@@ -225,6 +225,7 @@ void WriteFatalLog(std::string_view a) { ps3_log("[ps3] %.*s\n", int(a.size()), 
 namespace RecompMod { void RunMemoryInitializers() {} void RunPostRelInitializers() {} }
 void Memory::Reset() {}
 extern "C" {
+void ps3_not_a_place(uint32_t target, CpuContext* c) { ps3_fatal("our code called %08x, where the game has no place to enter (lr %08x, r3 %08x)", target, c ? c->lr : 0, c ? c->gpr[3] : 0); }
 void ps3_missing(const char* name) {  // stands in for what has no PS3 version yet (tools/link.sh)
     static const char* seen[1024]; static unsigned n;
     for (unsigned i = 0; i < n; i++) if (seen[i] == name) return;

@@ -1,5 +1,5 @@
-// lift <disc folder> <out folder> [hle.bin]: the rewritten code and its tables. hle.bin: the addresses
-// (32-bit, big-endian) of the functions that ours replace.
+// lift <disc folder> <out folder> [hle.bin] [ours.txt]: the rewritten code and its tables. hle.bin: the addresses
+// (32-bit, big-endian) of the functions that ours replace. ours.txt: addresses our code names (tools/our_calls.py).
 #include "lift.h"
 #include <cstdio>
 int main(int c, char** v) {
@@ -7,7 +7,12 @@ int main(int c, char** v) {
     Lift l; if (!l.load(v[1])) return 1;
     std::vector<uint32_t> hle;
     if (c > 3) { FILE* f = fopen(v[3], "rb"); if (!f) return 1; uint8_t b[4]; while (fread(b, 1, 4, f) == 4) { uint32_t a = game::be32(b); if (a && !l.hle.count(a)) { l.hle[a] = int(hle.size()); hle.push_back(a); } } fclose(f); }
+    // reached only from outside: the beginning, and what our code calls
+    l.entries.insert(game::ENTRY);
+    std::set<uint32_t> ours{game::ENTRY};
+    if (c > 4) { FILE* f = fopen(v[4], "r"); if (!f) return 1; unsigned a; while (fscanf(f, "%x", &a) == 1) if (!(a & 3)) { l.entries.insert(a); ours.insert(a); } fclose(f); }
     l.run();
+    { size_t n = 0; for (uint32_t a : ours) n += l.at(a) >= 0; printf("%zu places our code names\n", n); }
     printf("%zu instructions, %.2f MB -> %zu, %.2f MB (x%.3f); %zu entries, %zu traps, %zu special registers\n", l.ins.size(), l.ins.size() * 4 / 1e6, l.out.size(), l.out.size() * 4 / 1e6, double(l.out.size()) / l.ins.size(), l.entries.size(), l.traps.size(), l.spr.size());
     for (auto& e : l.count) printf("%8d %s\n", e.second, e.first.c_str());
     for (auto& e : l.odd) { printf("%s:", e.first.c_str()); for (size_t i = 0; i < e.second.size() && i < 8; i++) printf(" %08X", e.second[i]); puts(""); }

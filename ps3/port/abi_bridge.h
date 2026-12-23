@@ -3,6 +3,7 @@
 // below are what the rewritten code reaches in place of the game's own (see tools/lift).
 #pragma once
 #include "memory.h"
+#include "memory_access.h"
 #include "nsmbw_va.h"
 #include "ppc_runtime.h"
 #include "system_bridge.h"
@@ -24,7 +25,11 @@ extern "C" void ps3_call_game(uint32_t target, CpuContext* ctx);
 struct NativeFunction { uint32_t address; const char* name; void (*invoke)(CpuContext*); NativeFunction* next; };
 extern NativeFunction* g_nativeFunctions;
 
+extern "C" const uint8_t ps3_game_code[];
+extern "C" [[noreturn]] void ps3_not_a_place(uint32_t target, CpuContext* ctx);
 inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
+    // every place the game can be entered at holds the address of its rewritten code
+    if ((target & 3) || !MemoryInline::Mapped(target, 4) || *reinterpret_cast<const uint32_t*>(uintptr_t(target)) - uint32_t(uintptr_t(ps3_game_code)) >= 0x800000u) ps3_not_a_place(target, ctx);
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     if (TryGetCpuContext() == cpu) { ps3_call_game(target, cpu); return; }
     CpuContextScope scope(cpu);

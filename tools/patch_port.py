@@ -30,3 +30,6 @@ struct ConsoleRandom : CryptoPP::RandomNumberGenerator {
     ("thread_local CryptoPP::AutoSeededRandomPool random;", "ConsoleRandom random;"))
 # The memory a Wii has. The PC port gives the game 128 MB of the second kind
 patch("runtime/include/memory.h", "memory.h", ("kMem2Size = 128u * 1024u * 1024u;", "kMem2Size = 64u * 1024u * 1024u;"))
+# The disc's list of files: the plain way to shorten a path. The other one asks the console about every folder of every path
+patch("runtime/src/hle/storage/dvd.cpp", os.path.join(port, "runtime/src/hle/storage/dvd.cpp"),
+    ("const fs::path relative = fs::relative(entry.path(), root, entryEc);", "const fs::path relative = entry.path().lexically_relative(root);"))

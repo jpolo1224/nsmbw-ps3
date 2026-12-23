@@ -2,7 +2,7 @@
 # game_object.sh <disc> [hle.bin]: the game's code from your own disc as an object file for the linker. Stays on this computer.
 set -e
 R=$(cd "$(dirname "$0")/.." && pwd); O=$R/out/game; mkdir -p "$O"
-"$R/out/liftx" "$1" "$O" $2
+"$R/out/liftx" "$1" "$O" $2 $3
 cat > "$O/game.s" <<S
     .section ".text.game","ax"
     .align 7

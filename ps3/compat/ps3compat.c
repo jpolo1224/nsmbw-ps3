@@ -345,3 +345,13 @@ int symlink(const char *a, const char *b) { (void)a; (void)b; errno = ENOSYS; re
 ssize_t readlink(const char *a, char *b, size_t n) { (void)a; (void)b; (void)n; errno = EINVAL; return -1; }
 long pathconf(const char *a, int n) { (void)a; (void)n; return -1; }
 int fchmod(int fd, mode_t m) { (void)fd; (void)m; return 0; }
+
+/* The console numbers the kinds of directory entries its own way and the C++ library takes them for the usual
+ * ones, so it saw no files and no folders. "Unknown" makes it ask for each entry instead. */
+#include <dirent.h>
+struct dirent *__real___librt_readdir_r(struct _reent *r, DIR *d);
+struct dirent *__wrap___librt_readdir_r(struct _reent *r, DIR *d) {
+	struct dirent *e = __real___librt_readdir_r(r, d);
+	if (e) e->d_type = 0;
+	return e;
+}
