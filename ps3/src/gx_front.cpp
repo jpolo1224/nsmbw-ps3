@@ -55,10 +55,10 @@ struct Bell {
         lv2syscall4(90, uint64_t(uintptr_t(&id)), uint64_t(uintptr_t(&a)), 0, 1);
         if (int32_t(p1)) ps3_fatal("no semaphore: %x", uint32_t(p1));
     }
-    void ring() { std::atomic_thread_fence(std::memory_order_seq_cst); if (waiting.load(std::memory_order_relaxed)) lv2syscall2(94, id, 1); }
+    void ring() { std::atomic_thread_fence(std::memory_order_seq_cst); if (waiting.load(std::memory_order_relaxed)) { lv2syscall2(94, id, 1); } }
     template <class F> void wait(uint64_t us, F still) {
         waiting.store(true); std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (still()) lv2syscall2(92, id, us);
+        if (still()) { lv2syscall2(92, id, us); }
         waiting.store(false);
     }
 } s_work;
