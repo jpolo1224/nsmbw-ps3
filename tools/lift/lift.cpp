@@ -101,6 +101,8 @@ void Lift::run() {
       for (int k = 0; k < N; k++) { bool falls = false; if (k && ins[k - 1].at + 4 == ins[k].at) { u32 w = ins[k - 1].w; D i(w); falls = !((i.op == 18 && !(w & 1)) || (i.op == 19 && (i.x == 16 || i.x == 528 || i.x == 50) && !(w & 1) && (i.d & 20) == 20)); } if (!falls && !reached[k]) entries.insert(ins[k].at); } }
     // addresses of code put together in registers: lis + addi
     for (int k = 1; k < N; k++) { D i(ins[k].w); if (i.op != 14 || !i.a) continue; for (int j = k - 1; j >= 0 && j > k - 24; j--) { D p(ins[j].w); if (p.op == 15 && p.d == i.a) { if (!p.a) { u32 v = (u32(p.imm) << 16) + i.imm; if (!(v & 3) && at(v) >= 0) entries.insert(v); } break; } } }
+    // data among the code, and the empty words between functions
+    for (auto e = entries.begin(); e != entries.end();) if ((*e >= game::START_TABLE.from && *e < game::START_TABLE.to) || (at(*e) >= 0 && !word(*e))) e = entries.erase(e); else ++e;
     for (auto& h : hle) entries.insert(h.first);
     for (u32 a : entries) if (at(a) >= 0) ins[at(a)].leader = true;
     vector<char> entry(N); for (u32 a : entries) if (at(a) >= 0) entry[at(a)] = 1;

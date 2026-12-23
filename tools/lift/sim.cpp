@@ -15,6 +15,7 @@ struct Bad { string s; };
 static u64 bits(double d) { u64 u; memcpy(&u, &d, 8); return u; } static double dbl(u64 u) { double d; memcpy(&d, &u, 8); return d; }
 static float fl(u32 u) { float f; memcpy(&f, &u, 4); return f; } static u32 fb(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
+static mutex s_readMu; static map<u32, u32> s_read;  // words the game reads where we keep the address of our code: they must stay as they are
 struct Mem {
     const Lift& L; u64 seed; unordered_map<u32, uint8_t> w; Mem(const Lift& l, u64 s) : L(l), seed(s) {}
     uint8_t b(u32 a) {
@@ -72,7 +73,7 @@ struct Run {
         u32 w = game::be32(&L.mem[pc - game::MEM1]); D i(w); Cpu& c = g; auto R = [&](int r) { return u32(c.r[r]); }; u32 next = pc + 4;
         auto rec = [&](u32 v) { if (i.rc) Both::cr(c, 0, int(v) < 0 ? 8 : v ? 4 : 2); };
         auto ea = [&](u32 a) { if (!okaddr(a) || (a + 8 > ctx::AT && a < ctx::AT + ctx::SIZE) || (a >> 20) == 0x910) throw Out(); return a; };
-        auto load = [&](int op, int d, u32 a) { ea(a); switch (op & ~1) { case 32: c.r[d] = gm.get(a, 4); break; case 34: c.r[d] = gm.get(a, 1); break; case 40: c.r[d] = gm.get(a, 2); break; case 42: c.r[d] = u32(int(int16_t(gm.get(a, 2)))); break; case 48: c.f[d] = c.p[d] = nan1(fl(u32(gm.get(a, 4)))); break; case 50: c.f[d] = dbl(gm.get(a, 8)); break; } };
+        auto load = [&](int op, int d, u32 a) { ea(a); if (L.at(a & ~3u) >= 0 && L.entries.count(a & ~3u)) { lock_guard<mutex> l(s_readMu); s_read.insert({a & ~3u, pc}); } switch (op & ~1) { case 32: c.r[d] = gm.get(a, 4); break; case 34: c.r[d] = gm.get(a, 1); break; case 40: c.r[d] = gm.get(a, 2); break; case 42: c.r[d] = u32(int(int16_t(gm.get(a, 2)))); break; case 48: c.f[d] = c.p[d] = nan1(fl(u32(gm.get(a, 4)))); break; case 50: c.f[d] = dbl(gm.get(a, 8)); break; } };
         auto put = [&](u32 a, int n, u64 v) { ea(a); if ((a >> 8) != 0xCC0080) { gm.put(a, n, v); } gw.push_back({a, n, v}); };
         auto store = [&](int op, int d, u32 a) { switch (op & ~1) { case 36: put(a, 4, R(d)); break; case 38: put(a, 1, R(d) & 255); break; case 44: put(a, 2, R(d) & 0xFFFF); break; case 52: put(a, 4, fb(float(c.f[d]))); break; case 54: put(a, 8, bits(c.f[d])); break; } };
         auto adc = [&](u32 a, u32 b, int ci) { u64 s = u64(a) + b + ci; c.ca = s >> 32; return u32(s); };
@@ -213,5 +214,6 @@ int main(int c, char** v) {
     for (int t = 0; t < 8; t++) th.emplace_back([&] { for (;;) { size_t n = next++; if (n >= starts.size() * runs) return; u32 a = starts[n % starts.size()]; u64 seed = mix(n * 1000003 + 5); Run r(L, L.out, seed); string why; u32 where = 0; int k = r.go(a, seed, 400, why, where);
         if (k < 0) { fails++; lock_guard<mutex> g(mu); string key = why.substr(0, why.find(' ')); if (kinds[key]++ < 6) printf("from %08X at %08X (%08X): %s\n", a, where, game::be32(&L.mem[where - game::MEM1]), why.c_str()); } else total += k; } });
     for (auto& t : th) t.join();
+    for (auto& e : s_read) printf("read as data, but a place: %08X (%08X) by %08X\n", e.first, game::be32(&L.mem[e.first - game::MEM1]), e.second);
     printf("%zu beginnings x %d, %lld instructions compared, %d runs differ\n", starts.size(), runs, total.load(), fails.load()); for (auto& e : kinds) printf("  %6d %s\n", e.second, e.first.c_str());
 }

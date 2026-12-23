@@ -12,6 +12,8 @@ struct Module { const char* name; uint32_t base; };
 // US revision 2: where the game's own loader puts them
 constexpr Module modules[4] = {{"d_profileNP", 0x80768500u}, {"d_basesNP", 0x8076D6C0u}, {"d_enemiesNP", 0x809A2CE0u}, {"d_en_bossNP", 0x80B1C960u}};
 constexpr uint32_t ENTRY = 0x80004050u, SDA = 0x8042F680u, SDA2 = 0x80433080u;
+// what the start code copies and clears: a table that lies among the code, and has to stay as it is
+constexpr Range START_TABLE = {0x80006618u, 0x800066C0u};
 
 struct Image {
     uint8_t* mem;          // stands for MEM1
