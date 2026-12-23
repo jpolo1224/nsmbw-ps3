@@ -11,7 +11,7 @@
 namespace ctx {
 constexpr uint32_t AT = 0x8042FD00u, SIZE = 0xD00;
 constexpr int BASE = int(AT - game::SDA);
-constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, SPR = BASE + 0x200;
+constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, HOST_SP = BASE + 0x13C, HOST_TOC = BASE + 0x140, HOST_TLS = BASE + 0x144, T0 = BASE + 0x148, T1 = BASE + 0x150, SPR = BASE + 0x200;
 }
 constexpr int SDA2_OFF = int(game::SDA2 - game::SDA);
 
