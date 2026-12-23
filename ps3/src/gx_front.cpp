@@ -3,6 +3,7 @@
 // After gx_hw.cpp of mkwps3 by rooklz (https://github.com/rooklz/mkwps3), GPL-3.0.
 #include "nsmbw_va.h"
 #include "abi_bridge.h"
+#include "game_image.h"
 #include "gx_front.h"
 #include "overlay.h"
 #include "hle_stubs.h"
@@ -402,12 +403,29 @@ static void interrupt(CpuContext* c, uint32_t number, uint32_t function) {
     OS__RestoreInterrupts_801a65d4(level);
     c->gpr[3] = r3; c->gpr[4] = r4;
 }
+// When a picture is done the game always sleeps until the next refresh (EGG::AsyncDisplay::endRender), also when one went
+// by while it was being drawn: a little too late cost a whole refresh, and the game ran at half its speed. Its queue of
+// pictures keeps it at 60 without that. So for a picture that is late already, the flag that asks for the sleep is taken away.
+static void lateAlready() {
+    static uint32_t picture = ~0u, base, next; static int asked = -1;
+    const uint32_t d = Memory::Read32(game::SDA - 18472u);
+    if (!Memory::Contains(d, 176) || Memory::Read32(d + 152)) return;     // 152: another way of counting, which this game does not use
+    const uint8_t flags = Memory::Read8(d);
+    if (asked < 0) { asked = flags & 2; ps3_log("[gx] the game %s for each refresh\n", asked ? "sleeps" : "does not sleep"); base = next = Memory::Read32(d + 168); }
+    if (!asked) return;
+    const uint32_t now = Memory::Read32(d + 168), at = Memory::Read32(d + 16);  // refreshes and pictures so far
+    if (at != picture) { picture = at; base = next; }
+    const int32_t missed = int32_t(now - base);
+    next = missed > 1 ? now : base + 1;                                     // more than one is not made up for
+    Memory::Write8(d, uint8_t(missed > 0 ? flags & ~2 : flags | 2));
+}
 void service(CpuContext* c) {
     if (!s_up || !c) return;
     if (s_rung != s_written.load(std::memory_order_relaxed)) publish();
     if (!OS_HLE_InterruptsEnabled()) return;
     const uint32_t finish = s_finish.load(std::memory_order_acquire);
     if (finish != s_finishSeen) {
+        lateAlready();
         s_finishSeen = finish; const uint16_t pe = reg<uint16_t>(PE_INTERRUPT); setReg<uint16_t>(PE_INTERRUPT, pe | 8);
         if (pe & 2) interrupt(c, 19, NSMBW_VA(0x801C5340u));
     }
