@@ -20,4 +20,4 @@ jobs:
         shell: bash
         run: |
           export CXX=$PS3DEV/ppu/bin/ppu-g++ JOBS=$(nproc) TOP=60 EXTRA="-mcpu=cell -include $PWD/ps3/compat/ps3compat.h -include $PWD/ps3/compat/ps3_mutex.hpp -include $PWD/ps3/compat/port_compat.hpp -I$PWD/ps3/compat -I$PSL1GHT/ppu/include -I$PS3DEV/portlibs/ppu/include -DLLONG_MAX=__LONG_LONG_MAX__ -DLLONG_MIN=-__LONG_LONG_MAX__-1LL -DULLONG_MAX=__LONG_LONG_MAX__*2ULL+1ULL"
-          bash tools/survey_port.sh; grep FAIL build/survey/result | head -150; cat build/survey/err/*.txt | grep 'error:' | sort -u | head -150 || true
+          bash tools/survey_port.sh; grep FAIL build/survey/result | head -150 || true; cat build/survey/err/*.txt | grep 'error:' | sort -u | head -150 || true

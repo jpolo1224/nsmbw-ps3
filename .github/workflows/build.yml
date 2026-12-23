@@ -1,0 +1,51 @@
+name: build
+# Our code and the PC port's public source as PS3 objects. The game's code is not here and is never sent here.
+on:
+  push:
+    paths: ['ps3/**', 'tools/build.sh', 'tools/patch_port.py', '.github/workflows/build.yml']
+  workflow_dispatch:
+concurrency: {group: build, cancel-in-progress: true}
+jobs:
+  compile:
+    strategy:
+      fail-fast: false
+      matrix: {part: [0, 1, 2, 3]}
+    runs-on: ubuntu-latest
+    container: hldtux/ps3dev:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Port's source
+        run: |
+          (apt-get update -qq && apt-get install -y -qq git python3 ccache) 2>&1 | tail -1
+          git config --global --add safe.directory '*'
+          git init -q ext/NSMBWiicompiled && cd ext/NSMBWiicompiled
+          git fetch -q --depth 1 https://github.com/ral1009/NSMBWiicompiled ca7d037ffb801ad79e480d8dbda2c2a6643fc06d && git checkout -q FETCH_HEAD
+      - uses: actions/cache/restore@v4
+        with: {path: ccache, key: "ccache-${{ matrix.part }}-${{ github.run_id }}", restore-keys: "ccache-${{ matrix.part }}-"}
+      - name: Compile
+        shell: bash
+        run: |
+          export CCACHE_DIR=$PWD/ccache CCACHE_BASEDIR=$PWD CCACHE_COMPILERCHECK=content
+          rc=0; bash tools/build.sh ${{ matrix.part }} 4 || rc=$?
+          tar czf objs.tgz -C build/o $(cd build/o && ls *.o)
+          exit $rc
+      - uses: actions/cache/save@v4
+        if: always()
+        with: {path: ccache, key: "ccache-${{ matrix.part }}-${{ github.run_id }}"}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "objs-${{ matrix.part }}", path: objs.tgz, retention-days: 5}
+  toolkit:
+    runs-on: ubuntu-latest
+    container: hldtux/ps3dev:latest
+    steps:
+      - name: The toolkit's libraries, for the link on the builder's computer
+        shell: bash
+        run: |
+          g=$PS3DEV/ppu/bin/ppu-g++; echo 'int main(){return 0;}' > a.cpp; $g -mcpu=cell -v a.cpp -o a.elf -Wl,--verbose > link.txt 2>&1 || true
+          mkdir lib; for f in crt1.o crti.o crtn.o crtbegin.o crtend.o ecrti.o ecrtn.o lv2-crt0.o lv2.ld libgcc.a libstdc++.a libsupc++.a libc.a libm.a libsysbase.a librt.a; do q=$($g -mcpu=cell -print-file-name=$f); [ -f "$q" ] && cp "$q" lib/; done
+          find $PSL1GHT/ppu/lib $PS3DEV/portlibs/ppu/lib $PS3DEV/ppu -name '*.a' -path '*lib*' | sort > all.txt
+          for l in rsx gcm_sys io audio net netctl sysmodule sysutil sysfs lv2 rt z; do f=$(find $PSL1GHT/ppu/lib $PS3DEV/portlibs/ppu/lib $PS3DEV/ppu/ppu/lib -name "lib$l.a" 2>/dev/null | head -1); [ -n "$f" ] && cp "$f" lib/; done
+          ls -l lib; tar czf toolkit.tgz lib link.txt all.txt
+      - uses: actions/upload-artifact@v4
+        with: {name: toolkit, path: toolkit.tgz, retention-days: 5}
