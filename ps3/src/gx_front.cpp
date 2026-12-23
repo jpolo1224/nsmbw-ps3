@@ -39,6 +39,7 @@ void spu_vtx_join(void);
 void rsx_ring_release(void);
 extern unsigned long long g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks;
 extern uint64_t g_ring_wraps, g_kept_hits, g_kept_made, g_kept_changed, g_kept_full, g_spu_jobs;
+extern uint64_t g_ppu_draws, g_ppu_verts, g_spu_too_big;
 extern uint32_t g_keep_used;
 void gx_render_texture_cost(char* out, unsigned n);
 extern uint64_t g_sg_count, g_sg_ticks[4];
@@ -283,6 +284,9 @@ void housekeeping() {
         static uint64_t kept[4]; const uint64_t k[4] = {g_kept_hits, g_kept_made, g_kept_changed, g_spu_jobs};
         if (n0 && n) ps3_log("[gx] shapes a picture: %.0f drawn as they were, %.0f converted jobs; %llu newly kept, %llu had changed; %u KB kept, begun again %llu times\n",
             double(k[0] - kept[0]) / double(n), double(k[3] - kept[3]) / double(n), (unsigned long long)(k[1] - kept[1]), (unsigned long long)(k[2] - kept[2]), g_keep_used >> 10, (unsigned long long)g_kept_full);
+        static uint64_t ppu[3]; const uint64_t q[3] = {g_ppu_draws, g_ppu_verts, g_spu_too_big};
+        if (n0 && n) ps3_log("[gx] left to the main processor a picture: %.1f shapes, %.0f points; %.1f shapes were more than one job\n", double(q[0] - ppu[0]) / double(n), double(q[1] - ppu[1]) / double(n), double(q[2] - ppu[2]) / double(n));
+        std::memcpy(ppu, q, sizeof ppu);
         std::memcpy(kept, k, sizeof kept);
         std::memcpy(was, now, sizeof was); n0 = frames;
     }

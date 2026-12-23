@@ -3353,6 +3353,7 @@ static u32 rsx_primitive(GXPrimitive p)
     }
 }
 
+u64 g_ppu_draws, g_ppu_verts;       /* what the SPUs did not take */
 /* Decode one primitive's vertices on the PPU into `out`. When the first
  * vertex carries matrix indices they replace *posmtx_idx and texmtx_idx, the
  * way the per-draw constant upload expects. 0 on success; -1 when the draw
@@ -3364,6 +3365,7 @@ static int ppu_decode_vertices(const GXState *g, unsigned vat, u32 addr,
 {
     unsigned i, t;
 
+    g_ppu_draws++; g_ppu_verts += vertex_count;
     for (i = 0; i < vertex_count; i++) {
         VtxAttributes a;
         u32 consumed = vtx_decode(&g->parser.cp, vat, addr, &a);
@@ -4222,19 +4224,25 @@ extern u32 g_draw_info_idx; extern int g_draw_info_arm; extern u32 g_draw_info_m
         }
         if (spu_vtx_active() && vertex_count > SPU_VTX_MAX_VERTS)
             g_spu_too_big++;
-        if (spu_vtx_active() && vertex_count <= SPU_VTX_MAX_VERTS) {
-            SpuVtxJob job; u32 io_off;
+        if (spu_vtx_active()) {
+            /* NSMBW draws a course's blocks as one list of quads, thousands of
+             * vertices long. More than one job can carry goes out as several,
+             * whose vertices end up side by side. */
+            SpuVtxJob job; u32 io_off, at;
             u8 *dst = spu_vtx_reserve(vertex_count, &io_off);
-            int jb;
+            int jb = dst != NULL && vertex_count != 0;
             prof_enter(PH_SPUJOB);
-            jb = dst && vtx_build_spu_job(&g->parser.cp, vat, data_addr,
-                                          vertex_count, (u64)(uintptr_t)dst,
-                                          &job) == 0;
-            if (jb && has_pnmtxidx) {
-                extern uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen);
-                extern u32 g_xf_generation;
-                job.skin_ea = spu_vtx_skin_store(g->xf.mem, SPU_SKIN_BYTES, g_xf_generation);
-                if (!job.skin_ea) jb = 0;
+            for (at = 0; jb && at < vertex_count; at += SPU_VTX_MAX_VERTS) {
+                const u32 part = vertex_count - at < SPU_VTX_MAX_VERTS ? vertex_count - at : SPU_VTX_MAX_VERTS;
+                jb = vtx_build_spu_job(&g->parser.cp, vat, data_addr + at * vertex_size, part,
+                                       (u64)(uintptr_t)(dst + (size_t)at * SPU_RV_BYTES), &job) == 0;
+                if (jb && has_pnmtxidx) {
+                    extern uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen);
+                    extern u32 g_xf_generation;
+                    job.skin_ea = spu_vtx_skin_store(g->xf.mem, SPU_SKIN_BYTES, g_xf_generation);
+                    if (!job.skin_ea) jb = 0;
+                }
+                if (jb && spu_vtx_submit(&job) != 0) jb = 0;    /* what was sent only fills unused space */
             }
             prof_exit();
             if (jb) {
@@ -4255,7 +4263,6 @@ extern u32 g_draw_info_idx; extern int g_draw_info_arm; extern u32 g_draw_info_m
                             mp += 1;
                         }
                 }
-                spu_vtx_submit(&job);
                 spu_draw_io_off = io_off;
                 spu_draw_active = 1;
                 goto decode_done;
