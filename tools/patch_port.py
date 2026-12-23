@@ -36,6 +36,10 @@ patch("runtime/src/hle/storage/dvd.cpp", os.path.join(port, "runtime/src/hle/sto
 # A transfer from the serial port clears the buffer it is given: at the game's own address, not at the PC's copy of it
 patch("runtime/src/hle/exi.cpp", os.path.join(port, "runtime/src/hle/exi.cpp"),
     ("std::memset(MKW_FLAT_GUEST_BASE + mar, 0, length);", "if (uint8_t* p = MemoryInline::GetPointerFast(mar | 0x80000000u, length)) std::memset(p, 0, length);"))
+# Where a Wii would be interrupted because a picture is done, and before a thread waits for one
+patch("runtime/src/hle/os/os_scheduler.cpp", os.path.join(port, "runtime/src/hle/os/os_scheduler.cpp"),
+    ("extern \"C\" void SelectThread_801b4fe0(CpuContext* ctx)\n{\n", "extern \"C\" void ps3_gx_flush();\nextern \"C\" void ps3_gx_service(CpuContext* ctx);\nextern \"C\" void SelectThread_801b4fe0(CpuContext* ctx)\n{\n    ps3_gx_flush();\n"),
+    ("                Audio_HLE_Poll(cpu);\n", "                Audio_HLE_Poll(cpu);\n                ps3_gx_service(cpu);\n"))
 # The files that come with the port lie next to the program
 patch("runtime/include/runtime_config.h", "runtime_config.h",
     ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"))

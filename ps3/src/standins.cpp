@@ -51,9 +51,6 @@ AuroraDisplayMode aurora_get_display_mode() { return AURORA_DISPLAY_MODE_BORDERL
 void AuroraGetSurfaceSize(u32* w, u32* h) { *w = 1280; *h = 720; }
 
 // Graphics questions the game asks
-static GXFifoObj theFifo;
-GXFifoObj* GXInit(void*, u32) { return &theFifo; }
-GXFifoObj* GXGetCPUFifo(void) { return &theFifo; }
 void GXGetVtxDesc(GXAttr, GXAttrType* type) { *type = GX_NONE; }
 u32 GXGetTexBufferSize(u16 width, u16 height, u32 format, GXBool mipmap, u8 maxLod) {
     u32 bw = 4, bh = 4, bytes = 32;

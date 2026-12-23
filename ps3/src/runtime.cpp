@@ -2,6 +2,7 @@
 // table of places its code can jump to, and the calls and instructions that end up with us.
 #include "abi_bridge.h"
 #include "game_image.h"
+#include "gx_front.h"
 #include "ps3_runtime.h"
 #include <algorithm>
 #include <cmath>
@@ -60,7 +61,7 @@ bool ps3_map_memory() {
     uint32_t got = 0;
     // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
     { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
-    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size);
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(0x9C000000u, 3u << 20);  // the last: gx_front.cpp
 }
 
 // The word at every place the game's code can jump to holds where that code went.
@@ -96,19 +97,19 @@ void ps3_start_shared_block() {
 }
 
 // ---- the graphics FIFO: the game's code writes to s_fifo, which we hand on before anything of ours runs
-static void drainFifo() {
+void ps3_drain_fifo() {
     const uint32_t base = uint32_t(uintptr_t(s_fifo)), n = at<uint32_t>(FIFO) - base;
     if (!n) return;
     if (n > FIFO_SIZE) ps3_fatal("the game wrote %u bytes of graphics at once", n);
     if (n > s_fifoPeak) s_fifoPeak = n;
     at<uint32_t>(FIFO) = base;
-    GX_HLE_FIFO_WriteBurst(s_fifo, n);
+    gx::feed(s_fifo, n);
 }
 
 // ---- the game calls one of our functions
 static uint32_t s_seen[4096 / 32];
 extern "C" void ps3_hle_dispatch(uint32_t i, CpuContext* ctx) {
-    drainFifo();
+    ps3_drain_fifo();
     if (i >= T.hles || !s_hle[i]) ps3_fatal("the game called %08x, which has no function here", i < T.hles ? T.hle[i] : i);
     if (i < 4096 && !(s_seen[i / 32] >> (i % 32) & 1)) { s_seen[i / 32] |= 1u << (i % 32); ps3_log("[call] %08x %s (from %08x)\n", T.hle[i], s_hleName[i], ctx->lr); }
     CpuContextScope scope(ctx);
@@ -219,6 +220,7 @@ static bool firstTime(uint32_t a) {
     return n < 64;
 }
 uint32_t HardwareRead(uint32_t a, uint32_t size) {
+    if (gx::owns(a)) { ps3_drain_fifo(); return gx::read(a, size); }
     if (size == 4) { uint32_t v = 0;
 #define X(n) if (n##_HLE_TryRead32(a, &v)) return v;
         REG32(X)
@@ -232,7 +234,8 @@ uint32_t HardwareRead(uint32_t a, uint32_t size) {
     return 0;
 }
 void HardwareWrite(uint32_t a, uint32_t v, uint32_t size) {
-    if (IsGpuFifoAddress(a)) { drainFifo(); if (size == 4) GX_HLE_FIFO_Write32(v); else if (size == 2) GX_HLE_FIFO_Write16(uint16_t(v)); else GX_HLE_FIFO_Write8(uint8_t(v)); return; }
+    if (IsGpuFifoAddress(a)) { ps3_drain_fifo(); v <<= 32 - 8 * size; gx::feed(reinterpret_cast<const uint8_t*>(&v), size); return; }
+    if (gx::owns(a)) { ps3_drain_fifo(); gx::write(a, v, size); return; }
     if (size == 4) {
 #define X(n) if (n##_HLE_TryWrite32(a, v)) return;
         REG32(X)

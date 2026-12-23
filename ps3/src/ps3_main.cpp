@@ -3,6 +3,7 @@
 #include "abi_bridge.h"
 #include "fiber_manager.h"
 #include "game_image.h"
+#include "gx_front.h"
 #include "hle_stubs.h"
 #include "ps3_runtime.h"
 #include "timebase_contract.h"
@@ -73,6 +74,7 @@ void* run(void*) {
     if (!ps3_map_memory()) return nullptr;
     loadGame(); ps3_start_shared_block(); seedLowMemory();
     ps3_log("[ps3] the game is in memory\n");
+    gx::start();
     DVDInit_8015EA1C();
     InitializePersistentCpuContext();
     CpuContext& cpu = GetPersistentCpuContext(); cpu.gpr[1] = 0x817F0000u;
