@@ -4,6 +4,7 @@
 #include "nsmbw_va.h"
 #include "abi_bridge.h"
 #include "gx_front.h"
+#include "overlay.h"
 #include "hle_stubs.h"
 #include "ps3_runtime.h"
 #include <atomic>
@@ -179,6 +180,7 @@ void pictureDone() {
 uint64_t s_gameJoin;
 void joinForGame() { const unsigned long long t = g_spu_join_ticks; spu_vtx_join(); s_gameJoin += g_spu_join_ticks - t; }
 void loadBp(uint32_t w) {
+    if (w >> 24 == 0x52 && (w & 0x4000)) overlay_play();
     s_sink->load_bp(s_sink->ctx, w);
     if (w >> 24 == 0x52 && (w & 0x4000)) pictureDone();
     switch (w >> 24) {

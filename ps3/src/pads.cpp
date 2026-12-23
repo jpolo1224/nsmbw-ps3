@@ -1,12 +1,16 @@
 // Controllers as Wii Remotes held sideways. What a button means depends on where the player is, like in the PC port
 // (its nsmbw_controls.cpp has the same layout as its defaults); the PC port's KPADRead then hands it to the game.
 #include "ps3_runtime.h"
+#include "controls.h"
+#include "overlay.h"
 #include "memory.h"
 #include "nsmbw_va.h"
 #include <cstring>
 #include <io/pad.h>
+#include <cstdio>
 
 extern "C" int rsx_xmb_menu_open(void);
+uint32_t g_ps3Scene;  // for the PC port's menus and counters: 3 the map, 5 a course
 
 namespace {
 enum : uint32_t { LEFT = 1u << 0, RIGHT = 1u << 1, DOWN = 1u << 2, UP = 1u << 3, PLUS = 1u << 4, TWO = 1u << 8, ONE = 1u << 9, A = 1u << 11, MINUS = 1u << 12, SHAKE = 1u << 31 };
@@ -15,9 +19,49 @@ enum { PADS = 4 };
 struct Pad { bool here; padData data; float roll; bool motion; } s_pad[PADS];  // roll: how far it leans to the right, -1 to 1
 int s_player[PADS], s_players;  // which controller each player holds
 bool s_started;
+uint32_t s_held, s_presses; bool s_blocked;  // for the port's menu; blocked: until the button that closed it is let go
+
+struct Player { uint8_t action[controls::BUTTONS]; uint8_t tilt; };
+constexpr Player STANDARD = {{controls::JUMP, controls::BUBBLE, controls::RUN, controls::RUN, controls::SPIN, controls::SPIN, controls::SPIN, controls::SPIN}, 1};
+Player s_set[controls::PLAYERS] = {STANDARD, STANDARD, STANDARD, STANDARD}; bool s_changed;
+constexpr const char* SET_FILE = PS3_USRDIR "/data/controls.txt";
+void readSet() {
+    FILE* f = std::fopen(SET_FILE, "r"); if (!f) return;
+    for (Player& p : s_set) {
+        unsigned v[controls::BUTTONS + 1]; Player q; bool good = true;
+        for (unsigned& x : v) good = good && std::fscanf(f, "%u", &x) == 1;
+        for (int i = 0; good && i < controls::BUTTONS; i++) { good = v[i] < controls::ACTIONS; q.action[i] = uint8_t(v[i]); }
+        if (!good || v[controls::BUTTONS] >= controls::TILTS) break;
+        q.tilt = uint8_t(v[controls::BUTTONS]); p = q;
+    }
+    std::fclose(f);
+}
+int stick(unsigned v) { return int(v & 255) - 128; }
+void menuButtons() {
+    using namespace controls;
+    uint32_t now = 0;
+    for (const Pad& p : s_pad) {
+        if (!p.here || p.data.len <= 0) continue;
+        const padData& d = p.data; const int x = stick(d.ANA_L_H), y = stick(d.ANA_L_V);
+        if (d.BTN_UP || y < -64) now |= UP;
+        if (d.BTN_DOWN || y > 64) now |= DOWN;
+        if (d.BTN_LEFT || x < -64) now |= LEFT;
+        if (d.BTN_RIGHT || x > 64) now |= RIGHT;
+        if (d.BTN_CROSS) now |= SELECT;
+        if (d.BTN_CIRCLE || d.BTN_START) now |= BACK;
+        if (d.BTN_L1) now |= TAB_LEFT;
+        if (d.BTN_R1) now |= TAB_RIGHT;
+    }
+    static int since;
+    s_presses = now & ~s_held;
+    since = now == s_held ? since + 1 : 0;
+    if (since >= 24 && since % 5 == 4) s_presses |= now & (UP | DOWN | LEFT | RIGHT);
+    s_held = now;
+    if (overlay_menu_open()) s_blocked = true; else if (!now) s_blocked = false;
+}
 
 void update() {
-    if (!s_started) { s_started = true; ps3_log("[pad] controllers: %x\n", ioPadInit(7)); }
+    if (!s_started) { s_started = true; ps3_log("[pad] controllers: %x\n", ioPadInit(7)); readSet(); }
     static padInfo info; static padData now;
     if (ioPadGetInfo(&info)) return;
     const bool taken = (info.info & 1) || rsx_xmb_menu_open();  // the PS button's menu is open
@@ -39,14 +83,13 @@ void update() {
         if (taken) std::memset(&p.data, 0, sizeof p.data);
     }
     s_players = n;
+    menuButtons();
 }
 const padData* held(uint32_t player) {
     if (player >= uint32_t(s_players)) return nullptr;
     const Pad& p = s_pad[s_player[player]];
     return p.here && p.data.len > 0 ? &p.data : nullptr;
 }
-int stick(unsigned v) { return int(v & 255) - 128; }
-
 uint32_t word(uint32_t a) { uint32_t v = 0; Memory::TryRead32(a, v); return v; }
 // The list of hint movies is a menu inside a course, and confirms with A
 bool hintList() {
@@ -70,15 +113,32 @@ Place find() {
 Place place() {
     static int last = -1;
     const Place p = find();
+    g_ps3Scene = word(NSMBW_VA(0x80428A42u) - 2u) & 0xFFFFu;
     if (p != last) { static const char* const name[] = {"a menu", "the map", "a course", "the hint movies"}; last = p; ps3_log("[pad] the buttons are those of %s\n", name[p]); }
     return p;
 }
 }
 
-extern "C" uint32_t NsmbwControlsPlayerCount() { update(); return s_players ? s_players : 1; }  // called once a picture, first
+namespace controls {
+int action(int p, int b) { return s_set[p].action[b]; }
+void setAction(int p, int b, int a) { s_set[p].action[b] = uint8_t(a); s_changed = true; }
+int tilt(int p) { return s_set[p].tilt; }
+void setTilt(int p, int t) { s_set[p].tilt = uint8_t(t); s_changed = true; }
+void standard(int p) { s_set[p] = STANDARD; s_changed = true; }
+bool here(int p) { return p < s_players; }
+bool hasMotion(int p) { return p < s_players && s_pad[s_player[p]].motion; }
+uint32_t presses() { return s_presses; }
+void save() {
+    if (!s_changed) return;
+    s_changed = false;
+    if (FILE* f = std::fopen(SET_FILE, "w")) { for (const Player& p : s_set) { for (uint8_t a : p.action) std::fprintf(f, "%u ", a); std::fprintf(f, "%u\n", p.tilt); } std::fclose(f); }
+}
+}
+
+extern "C" uint32_t NsmbwControlsPlayerCount() { update(); place(); overlay_tick(); return s_players ? s_players : 1; }  // called once a picture, first
 extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
     const padData* d = held(player);
-    if (!d) return 0;
+    if (!d || s_blocked || overlay_menu_open()) return 0;
     const Place at = place();
     uint32_t w = 0;
     const int x = stick(d->ANA_L_H), y = stick(d->ANA_L_V);
@@ -88,10 +148,15 @@ extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
     if (d->BTN_DOWN || y > 50) w |= SCREEN_DOWN;
     if (d->BTN_START) w |= PLUS;
     if (d->BTN_SELECT) w |= MINUS;
+    if (at == COURSE) {  // as the player has set them
+        const bool down[controls::BUTTONS] = {d->BTN_CROSS != 0, d->BTN_CIRCLE != 0, d->BTN_SQUARE != 0, d->BTN_TRIANGLE != 0, d->BTN_L1 != 0, d->BTN_R1 != 0, d->BTN_L2 != 0, d->BTN_R2 != 0};
+        static constexpr uint32_t does[controls::ACTIONS] = {TWO, ONE, SHAKE, A, 0};
+        for (int i = 0; i < controls::BUTTONS; i++) if (down[i]) w |= does[controls::action(int(player), i)];
+        return w;
+    }
     if (d->BTN_L1 || d->BTN_R1 || d->BTN_L2 || d->BTN_R2) w |= SHAKE;
     if (d->BTN_CROSS) w |= at == HINTS ? A : TWO;
     switch (at) {
-        case COURSE: if (d->BTN_SQUARE || d->BTN_TRIANGLE) w |= ONE; if (d->BTN_CIRCLE) w |= A; break;
         case MAP: if (d->BTN_SQUARE) w |= ONE; if (d->BTN_TRIANGLE) w |= A; break;
         default: if (d->BTN_CIRCLE) w |= ONE; if (d->BTN_TRIANGLE) w |= at == HINTS ? TWO : A; break;
     }
@@ -100,9 +165,11 @@ extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
 // Tilting the remote: the controller itself or, while it is pushed, the right stick; only in a course
 extern "C" float NsmbwControlsReadTilt(uint32_t player) {
     const padData* d = held(player);
-    if (!d || place() != COURSE) return 0.0f;
+    if (!d || s_blocked || overlay_menu_open() || place() != COURSE) return 0.0f;
     const int x = stick(d->ANA_R_H), past = x > 32 ? x - 32 : x < -32 ? x + 32 : 0;
     if (past) return past > 95 ? 1.0f : past < -95 ? -1.0f : past / 95.0f;
     const float roll = s_pad[s_player[player]].roll, lean = roll > 0.05f ? roll - 0.05f : roll < -0.05f ? roll + 0.05f : 0.0f;  // nearly level is level
-    return lean / 0.95f;
+    static constexpr float most[controls::TILTS] = {0, 0.95f, 0.70f, 0.50f};  // the lean that tilts all the way
+    const float full = most[controls::tilt(int(player))], t = full > 0 ? lean / full : 0.0f;
+    return t > 1 ? 1.0f : t < -1 ? -1.0f : t;
 }

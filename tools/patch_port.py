@@ -47,3 +47,21 @@ patch("runtime/include/runtime_config.h", "runtime_config.h",
 patch("runtime/src/hle/vi.cpp", os.path.join(port, "runtime/src/hle/vi.cpp"),
     ("bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n", "extern \"C\" double rsx_display_hz(void);\nbool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n"),
     ("            const auto gapIntervals = (now", "            if (const double hz = rsx_display_hz(); hz > 0.0 && g_vi.tvFormat != 1) g_vi.retraceInterval = std::chrono::nanoseconds{int64_t(1.0e9 / hz)};\n            const auto gapIntervals = (now"))
+
+# The port's menu. Its pictures and fonts stay as they are on the disc (overlay.cpp colors them while they are drawn),
+# and are read in one go. Nothing may ask for a setting before main() has said where the settings are
+A = "runtime/src/product/nsmbw_menu_art.cpp"
+patch(A, os.path.join(port, A),
+    ("    std::ifstream in(path, std::ios::binary);\n    if (!in) return false;\n    out.assign(std::istreambuf_iterator<char>(in), {});\n",
+     "    FILE* f = std::fopen(path.c_str(), \"rb\");\n    if (!f) return false;\n    std::fseek(f, 0, SEEK_END); const long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);\n    out.resize(n > 0 ? size_t(n) : 0); const bool all = std::fread(out.data(), 1, out.size(), f) == out.size(); std::fclose(f);\n    if (!all) return false;\n"),
+    ("    if (offset < d.size()) {\n        out.gx.assign(d.begin() + std::ptrdiff_t(offset), d.end());\n        out.gxFormat = format;\n    }\n",
+     "    if (offset < d.size()) {\n        const size_t tile = format == 6 ? 64 : 32, tw = format == 3 || format == 4 || format == 5 || format == 6 ? 4 : 8, th = format == 0 || format == 14 ? 8 : 4;\n        const size_t need = (size_t(w) + tw - 1) / tw * ((size_t(h) + th - 1) / th) * tile;\n        if (offset + need > d.size()) return false;\n        out.gx.assign(d.begin() + std::ptrdiff_t(offset), d.begin() + std::ptrdiff_t(offset + need));\n        out.gxFormat = format; out.width = w; out.height = h;\n        return true;\n    }\n"),
+    ("ImTextureID Tinted(const Image& image, uint32_t black, uint32_t white) noexcept {", "#if 0\nImTextureID Tinted(const Image& image, uint32_t black, uint32_t white) noexcept {"),
+    ("                     useHd ? \"the HD pack\" : \"the disc\", hdOn ? \"on\" : \"off\", black, white);\n    return id;\n}\n", "                     useHd ? \"the HD pack\" : \"the disc\", hdOn ? \"on\" : \"off\", black, white);\n    return id;\n}\n#endif\n"))
+B = "runtime/src/product/nsmbw_title_biome.cpp"
+patch(B, os.path.join(port, B),
+    ("int g_choice = ChoiceFromKey(RuntimeConfigFile::TitleBiome());", "int g_choice = 0;"),
+    ("    g_last = g_files.empty() ? -1 : 0;", "    g_choice = ChoiceFromKey(RuntimeConfigFile::TitleBiome(\"grass\"));  // the game's own, until the player chooses\n    g_last = g_files.empty() ? -1 : 0;"),
+    ("std::random_device{}()", "unsigned(__builtin_ppc_get_timebase())"))
+L = "runtime/src/product/nsmbw_layout_patch.cpp"
+patch(L, os.path.join(port, L), ("if (RuntimeConfigFile::ButtonIcons(\"auto\") != \"wii\") {", "if (false) {  // the hand and the remote stay: nothing here repaints them"))

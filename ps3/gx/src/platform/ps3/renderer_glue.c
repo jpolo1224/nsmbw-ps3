@@ -672,3 +672,32 @@ const struct GxSink *mkw_renderer_sink(void)
 {
     return &s_sink;
 }
+
+/* The port's own drawing over the finished picture (ps3/src/overlay.cpp): the
+ * game's whole graphics state is set aside and put back, so the game never
+ * notices. The registers of the coming copy say which part of the EFB it is. */
+static struct { GXCPRegs cp; BPState bp; XFState xf; } s_aside;
+
+void gx_overlay_begin(u32 *copy_from, u32 *copy_size)
+{
+    GXState *g = gx_state();
+    s_aside.cp = g->parser.cp;
+    s_aside.bp = g->bp;
+    s_aside.xf = g->xf;
+    *copy_from = g->bp.raw[0x49];
+    *copy_size = g->bp.raw[0x4A];
+}
+
+void gx_overlay_end(void)
+{
+    extern u32 g_bp_generation, g_xf_generation, g_cp_generation;
+    extern u32 g_prog_generation, g_xf_light_generation, g_xf_post_generation;
+    GXState *g = gx_state();
+    g->parser.cp = s_aside.cp;
+    g->bp = s_aside.bp;
+    g->xf = s_aside.xf;
+    g->xf.mirror_dirty_pos = g->xf.mirror_dirty_post = ~0ull;
+    g->xf.mirror_dirty_nrm = ~0u;
+    g_bp_generation++; g_xf_generation++; g_cp_generation++;
+    g_prog_generation++; g_xf_light_generation++; g_xf_post_generation++;
+}

@@ -9,14 +9,6 @@
 #include <optional>
 #include <vector>
 
-// The PC port's options, as the game itself has them: it stops while a player changes size, and players bump into each other
-namespace settings_overlay::settings {
-bool PowerUpFreeze() noexcept { return true; }
-bool PlayerCollision() noexcept { return true; }
-bool InfiniteLives() noexcept { return false; }
-bool UnlimitedTime() noexcept { return false; }
-}
-
 // Mods from outside the disc: none
 namespace RuntimeRiivolution {
 const std::vector<Overlay>& Overlays() { static const std::vector<Overlay> none; return none; }
@@ -27,10 +19,8 @@ void NoteSkippedCodePart() {}
 extern "C" {
 float g_nsmbwAspectWidthFactor = 1.0f;  // 16:9
 
-// The port's own menus: nothing pending, and buttons go through untouched
+// The PC port's mouse and its ways to skip: nothing pending, and buttons go through untouched
 int32_t NsmbwMenuMouseTakeJump(uint32_t) { return -1; }
-int32_t NsmbwOptionsMenuTakeSound() { return -1; }
-int64_t NsmbwOptionsMenuTakeSoundPauseWord() { return -1; }
 uint32_t NsmbwMovieSkipFilterInput(uint32_t, uint32_t hold) { return hold; }
 uint32_t NsmbwTitleQuitFilterInput(uint32_t, uint32_t hold) { return hold; }
 

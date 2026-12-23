@@ -6,6 +6,7 @@
 #include "gx_front.h"
 #include "hle_stubs.h"
 #include "ps3_runtime.h"
+namespace nsmbw_layout_patch { void Register() noexcept; }
 #include "timebase_contract.h"
 #include <cstdio>
 #include <cstdlib>
@@ -129,6 +130,7 @@ int main() {
     mkdir(PS3_USRDIR "/data", 0777);
     if (FILE* f = fopen(PS3_USRDIR "/data/Config.toml", "wx")) { fputs("[paths]\ndvd_root = \"" PS3_USRDIR "/disc\"\n", f); fclose(f); }
     ps3_log("[ps3] New Super Mario Bros. Wii for PS3\n");
+    nsmbw_layout_patch::Register();  // the Options button in the game's own pause window
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
     pthread_t t;
     if (pthread_create(&t, &a, run, nullptr)) ps3_fatal("cannot start the game's thread");
