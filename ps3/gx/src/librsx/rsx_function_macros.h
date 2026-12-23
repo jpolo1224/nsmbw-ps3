@@ -17,9 +17,9 @@
 	 * behind the old block and half into the new one. */
 	s32 __attribute__((noinline,noipa)) rsxContextCallback(gcmContextData *context,u32 count)
 	{
-		register u64 r3 asm("r3") = (u64)(u32)(u64)context;
-		register u64 r4 asm("r4") = count;
-		register u64 opd asm("r5") = (u64)(u32)(u64)context->callback;
+		register u64 ctx32 asm("3") = (u64)(u32)(u64)context;
+		register u64 words asm("4") = count;
+		register u64 opd asm("5") = (u64)(u32)(u64)context->callback;
 		__asm__ __volatile__ (
 			"stdu	1,-128(1)\n"
 			"mr		31,2\n"
@@ -29,12 +29,12 @@
 			"bctrl\n"
 			"mr		2,31\n"
 			"addi	1,1,128\n"
-			: "+r"(r3), "+r"(r4), "+b"(opd)
+			: "+r"(ctx32), "+r"(words), "+b"(opd)
 			:
 			: "r0", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r31", "lr", "ctr", "xer", "cr0", "cr1", "cr5", "cr6", "cr7",
 			  "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "memory"
 		);
-		return (s32)r3;
+		return (s32)ctx32;
 	}
 	
 	#define RSX_FUNC_INTERNAL(func)		__rsx##func
