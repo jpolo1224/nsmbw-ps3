@@ -18,6 +18,7 @@ SYS_PROCESS_PARAM(1001, 0x100000)
 
 extern "C" { uint32_t g_dvdFstReservedBase = 0, g_dvdFstReservedSize = 0; }
 extern "C" void DVDInit_8015EA1C();
+extern "C" FILE *ps3_log_err, *ps3_log_out;  // ps3/compat/ps3compat.c
 
 namespace {
 struct File { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
@@ -110,6 +111,7 @@ PPC_NATIVE_OVERRIDE_VOID(80004040, ps3_before_main, (CpuContext* ctx), (ctx));
 int main() {
     freopen(PS3_USRDIR "/log.txt", "w", stderr); setvbuf(stderr, nullptr, _IOLBF, 1024);
     freopen(PS3_USRDIR "/out.txt", "w", stdout); setvbuf(stdout, nullptr, _IOLBF, 1024);
+    ps3_log_err = stderr; ps3_log_out = stdout;
     setenv("HOME", PS3_USRDIR, 1);
     setenv("RECOMPLAUNCHER_DATA", PS3_USRDIR "/data", 1);  // where the port keeps its settings and saves
     mkdir(PS3_USRDIR "/data", 0777);

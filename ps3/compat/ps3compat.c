@@ -1,9 +1,13 @@
 /* POSIX pieces PSL1GHT lacks, for libjuice and CoopNet on PS3. See ps3compat.h. */
+#include <errno.h>
+#include <reent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/systime.h>
@@ -240,9 +244,15 @@ static void thread_finish(struct ps3_pthread *t) {
 	sysThreadExit(0);
 }
 
+/* Every thread has streams of its own in this C library, and new ones go to the console: use the program's log */
+FILE *ps3_log_err, *ps3_log_out;
+
 static void thread_entry(void *p) {
 	struct ps3_pthread *t = (struct ps3_pthread *)p;
 	current_thread = t;
+	fileno(stderr); /* sets the thread's streams up first */
+	if (ps3_log_err) _REENT->_stderr = ps3_log_err;
+	if (ps3_log_out) _REENT->_stdout = ps3_log_out;
 	t->ret = t->fn(t->arg);
 	thread_finish(t);
 }
@@ -321,3 +331,17 @@ FILE *__wrap_fopen(const char *path, const char *mode) {
 	if (f) setvbuf(f, NULL, _IOFBF, 32 * 1024);
 	return f;
 }
+
+/* A Wii game replaces files by renaming over them; lv2 refuses while the target is there */
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+	struct stat a, b;
+	if (stat(from, &a) == 0 && S_ISREG(a.st_mode) && stat(to, &b) == 0 && S_ISREG(b.st_mode)) unlink(to);
+	return __real_rename(from, to);
+}
+
+/* The PS3's file system has no links and no such limits to ask for */
+int symlink(const char *a, const char *b) { (void)a; (void)b; errno = ENOSYS; return -1; }
+ssize_t readlink(const char *a, char *b, size_t n) { (void)a; (void)b; (void)n; errno = EINVAL; return -1; }
+long pathconf(const char *a, int n) { (void)a; (void)n; return -1; }
+int fchmod(int fd, mode_t m) { (void)fd; (void)m; return 0; }
