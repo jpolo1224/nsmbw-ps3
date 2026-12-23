@@ -691,6 +691,11 @@ static int rsx_tile_wait_idle(gcmContextData *ctx)
 /* How far rsx_video_init got, for the control port when it does not return. */
 const char *volatile g_rsx_init_step = "not started";
 
+/* What the player has chosen (ps3/src/settings.cpp): the picture's height, 0 for
+ * the screen's own; the game's 4:3 mode; the Wii's soft picture. */
+extern int ps3_picture_height(void), ps3_four_three(void), ps3_soft_picture(void);
+static int s_out_wide = 1;      /* the screen is 16:9 */
+
 int rsx_video_init(void)
 {
     /* RSX is a PROCESS-level resource: rsxInit() cannot be run a second time
@@ -829,7 +834,8 @@ ring_hook_done:;
      * asked rather than assumed: a display that will not take 480p keeps the
      * current mode. A file can force a different choice for comparison. */
     {
-        u32 want = VIDEO_RESOLUTION_720;
+        const int chosen = ps3_picture_height();
+        u32 want = chosen == 1080 ? VIDEO_RESOLUTION_1080 : chosen == 480 ? VIDEO_RESOLUTION_480 : VIDEO_RESOLUTION_720;
         FILE *rf = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/dolphin-res.txt", "r");
         if (rf) {
             unsigned v = 0;
@@ -878,9 +884,20 @@ ring_hook_done:;
      * pitch, so the pitch covers all 640 columns at the display's scale. At
      * 480p that changes nothing (720*4 already tiles as 3072); at 720p it
      * takes the pitch from 5120 to 6144. */
-    efb_w          = align_up_u32(res.width, 8u);   /* this game presents all 640 columns */
-    cfg.pitch      = want_tile ? gcmGetTiledPitchSize(efb_w * 4)
-                               : align_up_u32(efb_w * 4, 64u);
+    /* The picture is drawn in the size the player has chosen and fitted to the
+     * screen when it is done (rsx_efb_to_display): a screen that has no 1080p
+     * still shows the finer picture, scaled down. */
+    g_rsx.width  = res.width;
+    g_rsx.height = res.height;
+    switch (ps3_picture_height()) {
+    case 1080: g_rsx.width = 1920; g_rsx.height = 1080; break;
+    case 720:  g_rsx.width = 1280; g_rsx.height = 720;  break;
+    case 480:  if (res.height != 480) { g_rsx.width = 848; g_rsx.height = 480; } break;
+    default:   break;
+    }
+    efb_w          = align_up_u32(g_rsx.width, 8u);   /* this game presents all 640 columns */
+    cfg.pitch      = want_tile ? gcmGetTiledPitchSize(align_up_u32(res.width, 8u) * 4)
+                               : align_up_u32(res.width * 4, 64u);
 
     g_rsx_init_step = "videoConfigure";
     rc = videoConfigure(0, &cfg, NULL, 0);
@@ -889,9 +906,12 @@ ring_hook_done:;
         return -1;
     }
 
-    g_rsx.width  = res.width;
-    g_rsx.height = res.height;
-    g_rsx.pitch  = cfg.pitch;
+    s_out_wide = state.displayMode.aspect != VIDEO_ASPECT_4_3;
+    g_rsx.out_width  = res.width;
+    g_rsx.out_height = res.height;
+    g_rsx.out_pitch  = cfg.pitch;
+    g_rsx.pitch  = want_tile ? gcmGetTiledPitchSize(efb_w * 4)
+                             : align_up_u32(efb_w * 4, 64u);
     g_rsx.efb_width = efb_w;
 
     /* On NV4x colour pitch and depth pitch are separate registers, so the
@@ -919,10 +939,10 @@ ring_hook_done:;
      * 31.6 MiB for the untiled three-buffer layout it replaces. At 1280x720 it
      * is 14.6 / 18.2 MiB. Local memory is 256 MiB, so the buffer count is not
      * constrained by this. */
-    cb_h       = want_tile ? align_up_u32(g_rsx.height, GCM_TILE_LOCAL_ALIGN_HEIGHT)
-                           : g_rsx.height;
-    cb_size    = want_tile ? align_up_u32(g_rsx.pitch * cb_h, GCM_TILE_ALIGN_SIZE)
-                           : g_rsx.pitch * g_rsx.height;
+    cb_h       = want_tile ? align_up_u32(g_rsx.out_height, GCM_TILE_LOCAL_ALIGN_HEIGHT)
+                           : g_rsx.out_height;
+    cb_size    = want_tile ? align_up_u32(g_rsx.out_pitch * cb_h, GCM_TILE_ALIGN_SIZE)
+                           : g_rsx.out_pitch * g_rsx.out_height;
     /* GameCube/Wii hardware EFB is 640x528, while PAL/NTSC titles like Mario
      * Kart Wii present 608x456 and use rows 456..527 as an offscreen scratch
      * strip (e.g. sc={0 456 607 527} for post-processing and bloom LUTs).
@@ -961,6 +981,7 @@ ring_hook_done:;
             LOG_ERROR(LOG_VIDEO, "rsx: framebuffer %d has no RSX offset", i);
             return -1;
         }
+        memset(g_rsx.buffer[i], 0, cb_size);    /* the bars beside a 4:3 picture stay as they are here */
         if (want_tile && (g_rsx.offset[i] & (GCM_TILE_ALIGN_OFFSET - 1u))) {
             /* A 64 KiB-aligned CPU address whose RSX offset is not 64 KiB
              * aligned would mean the local-memory window does not start on a
@@ -985,6 +1006,7 @@ ring_hook_done:;
             LOG_ERROR(LOG_VIDEO, "rsx: EFB surface allocation failed; "
                                  "rendering into the display buffer");
             g_rsx.efb = NULL; g_rsx.efb_offset = 0;
+            g_rsx.width = g_rsx.out_width; g_rsx.height = g_rsx.out_height; g_rsx.pitch = g_rsx.out_pitch;
         } else {
             memset(g_rsx.efb, 0, g_rsx.efb_bytes);
             LOG_INFO(LOG_CORE, "rsx: EFB surface %ux%u at offset %08x (%u bytes)",
@@ -1110,7 +1132,7 @@ ring_hook_done:;
         for (i = 0; want_tile && i < RSX_BUFFERS; i++) {
             rc = gcmSetTileInfo((u8)(TILE_REGION_COLOR0 + (u32)i),
                                 GCM_LOCATION_RSX, g_rsx.offset[i], cb_size,
-                                g_rsx.pitch, GCM_COMPMODE_DISABLED,
+                                g_rsx.out_pitch, GCM_COMPMODE_DISABLED,
                                 0 /* base: no tag RAM when uncompressed */,
                                 (u8)TILE_BANK_COLOR);
             if (rc == 0)
@@ -1146,8 +1168,8 @@ ring_hook_done:;
     }
 
     for (i = 0; i < RSX_BUFFERS; i++) {
-        if (gcmSetDisplayBuffer((u8)i, g_rsx.offset[i], g_rsx.pitch,
-                                g_rsx.width, g_rsx.height) != 0) {
+        if (gcmSetDisplayBuffer((u8)i, g_rsx.offset[i], g_rsx.out_pitch,
+                                g_rsx.out_width, g_rsx.out_height) != 0) {
             LOG_ERROR(LOG_VIDEO, "rsx: gcmSetDisplayBuffer(%d) failed", i);
             return -1;
         }
@@ -1411,11 +1433,42 @@ static inline void rsx_batch_flush(void)
         g_rsx_batch_flush();
 }
 
+/* A picture of sw x sh into a place of dw x dh, starting dx from the left. */
+static void fit_picture(gcmContextData *c, u32 from, u32 from_pitch, u32 sw, u32 sh,
+                        u32 to, u32 to_pitch, u32 dx, u32 dw, u32 dh)
+{
+    gcmTransferScale sc;
+    gcmTransferSurface ds;
+
+    memset(&sc, 0, sizeof sc);
+    memset(&ds, 0, sizeof ds);
+    ds.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
+    ds.pitch  = (u16)to_pitch;
+    ds.offset = to;
+    sc.conversion = GCM_TRANSFER_CONVERSION_TRUNCATE;
+    sc.format     = GCM_TRANSFER_SCALE_FORMAT_A8R8G8B8;
+    sc.operation  = GCM_TRANSFER_OPERATION_SRCCOPY;
+    sc.clipX = sc.outX = (s16)dx;
+    sc.clipW = sc.outW = (u16)dw;
+    sc.clipH = sc.outH = (u16)dh;
+    sc.ratioX = rsxGetFixedSint32((f32)sw / (f32)dw);
+    sc.ratioY = rsxGetFixedSint32((f32)sh / (f32)dh);
+    sc.inW    = (u16)sw;
+    sc.inH    = (u16)sh;
+    sc.pitch  = (u16)from_pitch;
+    sc.origin = GCM_TRANSFER_ORIGIN_CORNER;
+    /* The same size is a straight copy and must not resample. */
+    sc.interp = sw == dw && sh == dh ? GCM_TRANSFER_INTERPOLATOR_NEAREST
+                                     : GCM_TRANSFER_INTERPOLATOR_LINEAR;
+    sc.offset = from;
+    rsxSetTransferScaleMode(c, GCM_TRANSFER_LOCAL_TO_LOCAL,
+                            GCM_TRANSFER_SURFACE);
+    rsxSetTransferScaleSurface(c, &sc, &ds);
+}
+
 void rsx_efb_to_display(void)
 {
     gcmContextData *c = s_ctx;
-    gcmTransferScale sc;
-    gcmTransferSurface ds;
 
     rsx_batch_flush();
 
@@ -1425,37 +1478,33 @@ void rsx_efb_to_display(void)
     }
     g_efb_blits++;
 
-    rsxSetWaitForIdle(c);
-    memset(&sc, 0, sizeof sc);
-    memset(&ds, 0, sizeof ds);
+    {
+        /* 4:3 on a wide screen: three quarters of its width, in the middle. */
+        const int bars = ps3_four_three() && s_out_wide;
+        const u32 w = bars ? (g_rsx.out_width * 3u / 4u) & ~7u : g_rsx.out_width;
+        const u32 x = ((g_rsx.out_width - w) / 2u) & ~3u;
+        u32 from = g_rsx.efb_offset, h = g_rsx.height;
 
-    ds.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
-    ds.pitch  = (u16)g_rsx.pitch;
-    ds.offset = g_rsx.offset[g_rsx.current];
-
-    sc.conversion = GCM_TRANSFER_CONVERSION_TRUNCATE;
-    sc.format     = GCM_TRANSFER_SCALE_FORMAT_A8R8G8B8;
-    sc.operation  = GCM_TRANSFER_OPERATION_SRCCOPY;
-    sc.clipX = 0; sc.clipY = 0;
-    sc.clipW = (u16)g_rsx.width; sc.clipH = (u16)g_rsx.height;
-    sc.outX  = 0; sc.outY  = 0;
-    sc.outW  = (u16)g_rsx.width; sc.outH  = (u16)g_rsx.height;
-    /* 1:1 -- the EFB surface has the display's exact geometry, so this is a
-     * straight copy and must not resample. */
-    sc.ratioX = rsxGetFixedSint32(1.0f);
-    sc.ratioY = rsxGetFixedSint32(1.0f);
-    sc.inW    = (u16)g_rsx.width;
-    sc.inH    = (u16)g_rsx.height;
-    sc.pitch  = (u16)g_rsx.pitch;
-    sc.origin = GCM_TRANSFER_ORIGIN_CORNER;
-    sc.interp = GCM_TRANSFER_INTERPOLATOR_NEAREST;
-    sc.offset = g_rsx.efb_offset;
-    sc.inX    = rsxGetFixedUint16(0.0f);
-    sc.inY    = rsxGetFixedUint16(0.0f);
-
-    rsxSetTransferScaleMode(c, GCM_TRANSFER_LOCAL_TO_LOCAL,
-                            GCM_TRANSFER_SURFACE);
-    rsxSetTransferScaleSurface(c, &sc, &ds);
+        rsxSetWaitForIdle(c);
+        /* The Wii's copy filter mixes each line with its neighbours. Through a
+         * picture with fewer lines the same comes out of the scaler. */
+        if (ps3_soft_picture()) {
+            static u32 *mem; static u32 offset; static int tried;
+            const u32 lines = g_rsx.height >= 1080u ? 540u : g_rsx.height >= 720u ? 480u : 360u;
+            if (!tried) {
+                tried = 1;
+                mem = (u32 *)rsxMemalign(64, g_rsx.pitch * lines);
+                if (mem && rsxAddressToOffset(mem, &offset) != 0) { rsxFree(mem); mem = NULL; }
+            }
+            if (mem) {
+                fit_picture(c, from, g_rsx.pitch, g_rsx.width, h, offset, g_rsx.pitch, 0, g_rsx.width, lines);
+                rsxSetWaitForIdle(c);
+                from = offset; h = lines;
+            }
+        }
+        fit_picture(c, from, g_rsx.pitch, g_rsx.width, h,
+                    g_rsx.offset[g_rsx.current], g_rsx.out_pitch, x, w, g_rsx.out_height);
+    }
 }
 
 void rsx_frame_begin(void)
@@ -1737,9 +1786,9 @@ void rsx_fill_cpu(int buffer, u32 argb)
      * with the RSX not involved at all. If this shows and GPU rendering does
      * not, the fault is in command submission rather than the display. */
     p = g_rsx.buffer[buffer];
-    for (y = 0; y < g_rsx.height; y++)
-        for (x = 0; x < g_rsx.width; x++)
-            p[y * (g_rsx.pitch / 4) + x] = argb;
+    for (y = 0; y < g_rsx.out_height; y++)
+        for (x = 0; x < g_rsx.out_width; x++)
+            p[y * (g_rsx.out_pitch / 4) + x] = argb;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1867,10 +1916,10 @@ void rsx_draw_char(u32 *fb, int pitch, int x, int y, u32 color, int scale,
             if (!(bits & (1u << col))) continue;   /* LSB = leftmost */
             for (sy = 0; sy < scale; sy++) {
                 int py = y + row * scale + sy;
-                if (py < 0 || py >= (int)g_rsx.height) continue;
+                if (py < 0 || py >= (int)g_rsx.out_height) continue;
                 for (sx = 0; sx < scale; sx++) {
                     int px = x + col * scale + sx;
-                    if (px < 0 || px >= (int)g_rsx.width) continue;
+                    if (px < 0 || px >= (int)g_rsx.out_width) continue;
                     fb[py * stride + px] = color;
                 }
             }
@@ -2098,15 +2147,15 @@ u32 rsx_count_differing(int buffer, u32 argb, u32 *sample_centre)
      * a triangle covering a fifth of the screen is not going to hide from a
      * grid this dense. */
     p      = g_rsx.buffer[buffer];
-    stride = g_rsx.pitch / 4;
+    stride = g_rsx.out_pitch / 4;
 
-    for (y = 0; y < g_rsx.height; y += 4)
-        for (x = 0; x < g_rsx.width; x += 4)
+    for (y = 0; y < g_rsx.out_height; y += 4)
+        for (x = 0; x < g_rsx.out_width; x += 4)
             if ((p[y * stride + x] & 0x00FFFFFFu) != (argb & 0x00FFFFFFu))
                 n++;
 
     if (sample_centre)
-        *sample_centre = p[(g_rsx.height / 2) * stride + (g_rsx.width / 2)];
+        *sample_centre = p[(g_rsx.out_height / 2) * stride + (g_rsx.out_width / 2)];
     return n;
 }
 
@@ -2115,9 +2164,9 @@ u32 rsx_sample(int buffer, float u, float v)
     u32 x, y;
     if (!g_rsx.inited || buffer < 0 || buffer >= RSX_BUFFERS)
         return 0;
-    x = (u32)(u * (float)(g_rsx.width  - 1));
-    y = (u32)(v * (float)(g_rsx.height - 1));
-    return g_rsx.buffer[buffer][y * (g_rsx.pitch / 4) + x];
+    x = (u32)(u * (float)(g_rsx.out_width  - 1));
+    y = (u32)(v * (float)(g_rsx.out_height - 1));
+    return g_rsx.buffer[buffer][y * (g_rsx.out_pitch / 4) + x];
 }
 
 /* Command-stream capture. The command ring lives in our own host memory, so
@@ -2175,8 +2224,8 @@ int rsx_video_screenshot(const char *path, unsigned step, unsigned which)
     if (!src) src = g_rsx.buffer[g_rsx.current];
     if (!src) return -1;
 
-    w = g_rsx.width / step;
-    h = g_rsx.height / step;
+    w = g_rsx.out_width / step;
+    h = g_rsx.out_height / step;
     f = fopen(path, "wb");
     if (!f) return -1;
     fprintf(f, "P6\n%u %u\n255\n", w, h);
@@ -2184,7 +2233,7 @@ int rsx_video_screenshot(const char *path, unsigned step, unsigned which)
     row = (unsigned char *)malloc((size_t)w * 3);
     if (!row) { fclose(f); return -1; }
     for (y = 0; y < h; y++) {
-        const u32 *sl = src + (size_t)(y * step) * (g_rsx.pitch / 4);
+        const u32 *sl = src + (size_t)(y * step) * (g_rsx.out_pitch / 4);
         for (x = 0; x < w; x++) {
             u32 p = sl[x * step];               /* ARGB8 in memory */
             if (g_shot_alpha) {

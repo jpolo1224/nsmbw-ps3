@@ -228,7 +228,7 @@ void overlay_play() {
     xff(0x0000, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}); xff(0x00F0, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
     xf(0x1008, 0x11); xf(0x1009, 1); xf(0x100E, 1); xf(0x1010, 1); xf(0x1012, 0); xf(0x103F, 1); xf(0x1040, 5 << 7);
     xff(0x101A, {w / 2.0f, h / -2.0f, 16777215.0f, x + w / 2.0f + 342, y + h / 2.0f + 342, 16777215.0f});
-    xff(0x1020, {2 / 1280.0f, -1, -2 / 720.0f, 1, -1, -0.5f}); xf(0x1026, 1);
+    xff(0x1020, {2 / ImGui::GetIO().DisplaySize.x, -1, -2 / 720.0f, 1, -1, -0.5f}); xf(0x1026, 1);
     static bool white = false; constexpr uint32_t WHITE = TEXTURES_END - 32;
     if (!white) { white = true; std::memset(reinterpret_cast<void*>(uintptr_t(WHITE)), 255, 32); }
     static const Texture plain = {WHITE, 8, 4, 1, 0xFFFFFFFFu, 0xFFFFFFFFu};

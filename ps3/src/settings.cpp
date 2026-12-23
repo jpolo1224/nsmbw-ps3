@@ -25,6 +25,7 @@ SWITCH(HudCoins, true)
 SWITCH(HudStarCoins, true)
 SWITCH(HudScore, true)
 SWITCH(ShowFps, false)
+SWITCH(TextureReplacements, true)
 #undef SWITCH
 
 static int* volumes() {
@@ -64,4 +65,24 @@ int LanguageIndex() noexcept {
 }
 void SetLanguageIndex(int i) noexcept { const auto& l = C::DiscLanguages(); if (i >= 0 && size_t(i) < l.size()) C::SetLanguage(C::LanguageTag(l[size_t(i)])); }
 }
+// The picture. Its height and shape are read once, as the game starts; the PC port's file keeps multiples of the Wii's 528 lines
+namespace {
+constexpr int HEIGHTS[] = {480, 720, 1080};
+int savedHeight() {
+    const float m = RuntimeConfigFile::ResolutionMultiplier(0.0f); if (m <= 0) return 0;
+    int best = 0; for (int h : HEIGHTS) if (!best || std::fabs(m * 528 - float(h)) < std::fabs(m * 528 - float(best))) best = h;
+    return best;
+}
+}
+int settings_height() { const int h = savedHeight(); return h ? h : 720; }
+void settings_set_height(int h) { RuntimeConfigFile::SetResolutionMultiplier(h <= 528 ? 1.0f : float(h) / 528); }  // the file takes none below 1
+bool settings_four_three() { return RuntimeConfigFile::ParseAspect(RuntimeConfigFile::AspectText()).fourThree; }
+void settings_set_four_three(bool on) { RuntimeConfigFile::SetAspectRatio(on ? "4:3" : "16:9"); }
+static bool& soft() { static bool v = !RuntimeConfigFile::DisableCopyFilter(true); return v; }  // not before main() has said where the file is
+bool settings_soft() { return soft(); }
+void settings_set_soft(bool on) { soft() = on; RuntimeConfigFile::SetDisableCopyFilter(!on); }
+extern "C" int ps3_picture_height(void) { static const int h = savedHeight(); return h; }
+extern "C" int ps3_four_three(void) { return RuntimeConfigFile::RunningAspect().fourThree; }
+extern "C" int ps3_soft_picture(void) { return soft(); }
+
 void settings_start() { for (int i = 0; i < 4; i++) settings_overlay::settings::hear(i); }

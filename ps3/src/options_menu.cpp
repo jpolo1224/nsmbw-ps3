@@ -2,6 +2,7 @@
 // rows, the sounds, how the game is held still), with a controller in place of mouse and keyboard and the settings a
 // PS3 has. Everything it draws comes from the player's disc.
 #include "controls.h"
+#include "hd_textures.h"
 #include "overlay.h"
 #include "ps3_runtime.h"
 #include "memory.h"
@@ -23,6 +24,8 @@
 
 extern "C" uint64_t mkw_renderer_frames(void);
 void settings_start();
+int settings_height(); void settings_set_height(int); bool settings_four_three(); void settings_set_four_three(bool); bool settings_soft(); void settings_set_soft(bool);
+extern "C" int ps3_four_three(void);
 
 namespace {
 namespace art = nsmbw_menu_art;
@@ -33,8 +36,8 @@ using draw::Rgb;
 using nsmbw_menu_text::Fmt;
 using nsmbw_menu_text::T;
 
-constexpr std::array<const char*, 4> kTabs = {"Gameplay", "Input", "Audio", "System"};
-enum { kGameplay, kInput, kAudio, kSystem };
+constexpr std::array<const char*, 5> kTabs = {"Gameplay", "Graphics", "Input", "Audio", "System"};
+enum { kGameplay, kGraphics, kInput, kAudio, kSystem };
 constexpr int kRowsShown = 5;
 float RowY(int k) { return 50.0f - 30.0f * float(k); }
 struct Layout { float left = -262, right = 262, bx0 = 60, bx1 = 262, sep = 270, tabs = 512; float bcx() const { return (bx0 + bx1) / 2; } };
@@ -77,6 +80,15 @@ std::vector<Row> BuildRows(int tab) {
         toggle("Show Star Coins", settings::HudStarCoins(), settings::SetHudStarCoins);
         toggle("Show score", settings::HudScore(), settings::SetHudScore);
         break;
+    case kGraphics: {
+        static constexpr int heights[] = {480, 720, 1080};
+        const int now = settings_height();
+        rows.push_back({T("Resolution"), Kind::Picker, {"480p", "720p", "1080p"}, now == 480 ? 0 : now == 720 ? 1 : 2, [](int v) { settings_set_height(heights[v]); }, T("Applies after a restart")});
+        rows.push_back({T("Aspect ratio"), Kind::Picker, {"16:9", "4:3"}, settings_four_three(), [](int v) { settings_set_four_three(v != 0); }, T("Applies after a restart")});
+        rows.push_back({T("Copy filter"), Kind::Toggle, {}, settings_soft(), [](int v) { settings_set_soft(v != 0); }, T("On: the softer picture of a Wii")});
+        if (hd_have()) toggle("HD textures", settings::TextureReplacements(), settings::SetTextureReplacements);
+        break;
+    }
     case kInput: {
         const int p = g.player;
         rows.push_back({T("Motion tilt"), Kind::Picker, {T("Off"), T("Low"), T("Medium"), T("High")}, controls::tilt(p), [p](int v) { controls::setTilt(p, v); },
@@ -299,7 +311,7 @@ void DrawFps() {
 bool overlay_menu_open() { return g.open || s_wanted; }
 
 void overlay_draw_all() {
-    static bool started; if (!started) { started = true; settings_start(); }
+    static bool started; if (!started) { started = true; settings_start(); if (ps3_four_three()) ImGui::GetIO().DisplaySize.x = 960; }
     if (!g.open && s_wanted) { s_wanted = false; Open(); }
     if (g.open && !art::Load()) { ps3_log("[menu] the disc's pictures for it cannot be read\n"); Close(); FinishClose(); }
     if (!g.open) {

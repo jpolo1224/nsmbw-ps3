@@ -28,6 +28,9 @@ typedef struct {
     u32  width;
     u32  height;
     u32  pitch;                 /* bytes per scanline, 4 bytes per pixel */
+    u32  out_width;             /* the screen's buffers: width, height and pitch */
+    u32  out_height;            /* above are those of the picture being drawn   */
+    u32  out_pitch;
     u32 *buffer[RSX_BUFFERS];   /* CPU-visible addresses                 */
     u32  offset[RSX_BUFFERS];   /* RSX-visible offsets                   */
     u32 *depth;                 /* depth buffer, CPU-visible             */

@@ -1,4 +1,5 @@
 /* gx_render.c — see gx_render.h. */
+#include "../../../../src/hd_textures.h"
 #include "gx_render.h"
 #include "rsx_video.h"
 #include "rsx_shader.h"
@@ -133,6 +134,7 @@ typedef struct {
     u32   check_frame;          /* when the bytes were last looked at */
     u32   made;                 /* which decode this is */
     u8    stale;                /* the bytes changed: decode again */
+    int   hd;                   /* its picture in a texture pack, or -1 */
     u32   tlut;                 /* palette selector -- same address + different
                                  * palette is a DIFFERENT texture (character
                                  * icons visibly duplicated without this) */
@@ -413,6 +415,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
              * (a flush of a neighbouring buffer that shares the page does not
              * force a re-decode). Sample the sequence before reading. */
             if (rows_update(e)) {
+                e->hd = -1;             /* one that changes is not the pack's */
                 tex_remember(e, t);
                 return e;
             }
@@ -475,6 +478,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             if (!pixels) {
                 tex_quarantine_reap(s_tex_frame, 1);
                 pixels = (u32 *)rsxMemalign(128, pitch * t->height);
+                if (!pixels) hd_drop();     /* free a few pictures from now */
             }
             if (!pixels)
                 return NULL;
@@ -616,6 +620,15 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             e->height = (u16)t->height;
             e->valid  = 1;
             rows_made(e);
+            e->hd = -1;
+            if (t->width > 4 && t->height > 4 && !rows_find(e->addr, e->width, e->height, e->fmt)) {
+                const int pal_n = t->format == GX_TF_C4 ? 16 : t->format == GX_TF_C8 ? 256 : t->format == GX_TF_C14X2 ? 16384 : 0;
+                const unsigned at = (t->tlut & 0x3FFu) << 4, have = (unsigned)(sizeof bp->tlut_mem / sizeof bp->tlut_mem[0]);
+                const unsigned entries = at >= have ? 0 : (unsigned)pal_n > have - at ? have - at : (unsigned)pal_n;
+                if (mem_valid_span(t->address) >= e->bytes)
+                    e->hd = hd_find(mem_ptr(t->address), e->bytes, t->format, t->width, t->height, ((t->mode0 >> 5) & 3u) != 0,
+                                    entries ? bp->tlut_mem + at : NULL, entries * 2u);
+            }
             {   const u64 took = tex_clock() - cost0;
                 s_texcost.full++; s_texcost.full_t += took;
                 if (took > s_texcost.worst_t) {
@@ -1802,6 +1815,23 @@ static void texcache_bind(gcmContextData *c, unsigned unit, const BPTexture *t,
     gt.pitch     = e->pitch;
     gt.offset    = e->offset;
 
+    HdView hv;
+    const int hd = e->hd >= 0 && hd_view(e->hd, e->width, e->height, &hv);
+    if (hd) {
+        gt.format = (hv.dxt5 ? 0x88 : 0x86) | (hv.linear ? GCM_TEXTURE_FORMAT_LIN : 0);   /* DXT5, DXT1 */
+        gt.mipmap = hv.levels;
+        gt.remap =
+            (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
+            (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+            (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
+            (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+            (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
+            (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+            (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
+            (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT);
+        gt.width = hv.w; gt.height = hv.h; gt.pitch = hv.pitch; gt.offset = hv.offset;
+    }
+
     if (unit < 8) {
         s_unit_e[unit] = e;
         s_unit_frame[unit] = s_tex_frame;
@@ -1809,11 +1839,29 @@ static void texcache_bind(gcmContextData *c, unsigned unit, const BPTexture *t,
         s_unit_mode1[unit] = t->mode1;
     }
     ufast_note(unit, t, e);
-    if (tex_bind_unchanged(unit, &gt, (u8)e->mips, t))
+    if (tex_bind_unchanged(unit, &gt, (u8)gt.mipmap, t))
         return;
-    tex_bind_remember(unit, &gt, (u8)e->mips, t);
+    tex_bind_remember(unit, &gt, (u8)gt.mipmap, t);
     g_tex_loads++;
     rsxLoadTexture(c, (u8)unit, &gt);
+    if (hd) {
+        /* The smaller levels start as much later as the picture is larger; an
+         * original without any uses the pack's down to its own size, which
+         * keeps a fine picture from shimmering. */
+        const unsigned mf = (t->mode0 >> 5) & 7u;
+        u32 most = hv.levels - 1u, minf = mf >= 4u ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
+        tex_apply_sampler(c, unit, t, hv.levels);
+        if (hv.levels > 1 && !(mf & 3u)) {
+            if (most > hv.scale) most = hv.scale;
+            if (most) minf = mf >= 4u ? GCM_TEXTURE_LINEAR_MIPMAP_LINEAR : GCM_TEXTURE_NEAREST_MIPMAP_NEAREST;
+        } else if (hv.levels > 1)
+            return;
+        rsxTextureControl(c, (u8)unit, GCM_TRUE, 0, (u16)(most << 8), 0);
+        rsxTextureFilter(c, (u8)unit, 0, (u8)minf,
+                         ((t->mode0 >> 4) & 1u) ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST,
+                         GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+        return;
+    }
     if (t->width <= 4 || t->height <= 4) {
         /* a strip of values, looked up by number: never an average of them */
         tex_apply_sampler(c, unit, t, 1);
@@ -2384,6 +2432,8 @@ void gx_render_frame_begin(void)
     rsx_fence_emit(s_tex_frame + 1u);
     s_tex_frame++;
     tex_quarantine_reap(s_tex_frame, 0);
+    if (hd_tick(s_tex_frame))
+        rsxInvalidateTextureCache(rsx_context(), GCM_INVALIDATE_TEXTURE);
 #ifdef __PS3__
     {   extern void spu_vtx_frame_mark(u32 serial);
         extern void spu_vtx_join(void);
