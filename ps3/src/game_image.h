@@ -18,6 +18,9 @@ constexpr Range START_TABLE = {0x80006618u, 0x800066C0u};
 // it is ordinary memory (at the end of MEM2, which a Wii keeps for its system software) and the functions that use it get that address.
 constexpr uint32_t LOCKED_CACHE = 0x93FF0000u, WII_LOCKED_CACHE = 0xE0000000u;
 constexpr Range LOCKED_CACHE_USERS[] = {{0x801AC5D0u, 0x801AC710u}, {0x80250230u, 0x80250D00u}, {0x8025A520u, 0x8025A780u}};
+// The game wipes the unused part of its main stack when it sets up threads. What our code and the game's share lies at the
+// bottom of that stack (tools/lift/lift.h), so the stack ends above it: the place that makes the address, and the new end.
+constexpr uint32_t STACK_END_AT = 0x801B491Cu, STACK_END = 0x80430A3Cu, WII_STACK_END = 0x8042FC3Cu;
 
 struct Image {
     uint8_t* mem;          // stands for MEM1

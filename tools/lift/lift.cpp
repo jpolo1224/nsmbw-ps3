@@ -173,6 +173,11 @@ void Lift::run() {
         case 10: case 11: if (w >> 21 & 1) bad("64-bit compare"); E(w); break;
         case 14:
             if (i.d == 2 || i.d == 13) { note("base register kept"); break; }
+            if (pc == game::STACK_END_AT) {
+                static_assert(game::STACK_END - 0x80430000u < 0x8000u && game::STACK_END >= ctx::AT + ctx::SIZE);
+                if (i.a != i.d || !(s.known >> i.a & 1) || s.val[i.a] + i.imm != game::WII_STACK_END) bad("the end of the stack is made elsewhere");
+                E(Df(14, i.d, i.a, int(game::STACK_END - s.val[i.a]))); setv(i.d, game::STACK_END, false); note("end of the stack"); break;
+            }
             if (!i.a) { E(w); setv(i.d, i.imm, true); if (i.imm >= 0) s.strict |= 1u << i.d; }
             else if (i.a == 2) { int d = i.imm + SDA2_OFF; if (d > 32767) { E(Df(15, 2, 13, 1)); E(Df(14, i.d, 2, d - 65536)); } else E(Df(14, i.d, 13, d)); setv(i.d, game::SDA2 + i.imm, true); }
             else if (i.a == 13) { E(w); setv(i.d, game::SDA + i.imm, true); }
