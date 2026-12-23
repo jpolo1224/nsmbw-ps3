@@ -65,3 +65,11 @@ patch(B, os.path.join(port, B),
     ("std::random_device{}()", "unsigned(__builtin_ppc_get_timebase())"))
 L = "runtime/src/product/nsmbw_layout_patch.cpp"
 patch(L, os.path.join(port, L), ("if (RuntimeConfigFile::ButtonIcons(\"auto\") != \"wii\") {", "if (false) {  // the hand and the remote stay: nothing here repaints them"))
+
+# The remotes' lists of commands (lights, rumble, sounds, turning off). The Wii's own start-up gives each a place in memory,
+# which nothing here runs: on a PC they end up at address 0, which a PS3 does not have. Nobody reads them, so all four
+# share one place, and they are emptied once a picture
+W = "projects/nsmbw/native/nsmbw_wpad_overrides.cpp"
+patch(W, os.path.join(port, W),
+    ("uint32_t g_connectedCount = 0;\n", "uint32_t g_connectedCount = 0;\nalignas(32) uint8_t s_commands[256 * 48];\nvoid EmptyCommandLists()\n{\n    for (uint32_t chan = 0; chan < 4; ++chan) for (uint32_t list : {0x160u, 0x5ECu}) {\n        const uint32_t at = kWpadCbStorageAddr + chan * kWpadCbStride + list;\n        Memory::Write8(at, 0); Memory::Write8(at + 1, 0);\n        Memory::Write32(at + 4, uint32_t(uintptr_t(s_commands + 128 * 48)));\n    }\n}\n"),
+    ("    if (count == g_connectedCount) return;\n", "    EmptyCommandLists();\n    if (count == g_connectedCount) return;\n"))

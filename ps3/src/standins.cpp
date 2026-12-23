@@ -19,6 +19,10 @@ void NoteSkippedCodePart() {}
 extern "C" {
 float g_nsmbwAspectWidthFactor = 1.0f;  // 16:9
 
+// Turning a remote off, which the game does with one that arrives in the middle of a course. As in the PC port the
+// controller stays, and its player can join from the map; the game's own code would talk to a Bluetooth chip.
+void WPADDisconnect_PS3(int32_t) {}
+PPC_NATIVE_OVERRIDE_VOID(801E0F80, WPADDisconnect_PS3, (int32_t chan), (chan));
 // The PC port's mouse and its ways to skip: nothing pending, and buttons go through untouched
 int32_t NsmbwMenuMouseTakeJump(uint32_t) { return -1; }
 uint32_t NsmbwMovieSkipFilterInput(uint32_t, uint32_t hold) { return hold; }

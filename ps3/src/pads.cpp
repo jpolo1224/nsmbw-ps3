@@ -15,7 +15,7 @@ uint32_t g_ps3Scene;  // for the PC port's menus and counters: 3 the map, 5 a co
 namespace {
 enum : uint32_t { LEFT = 1u << 0, RIGHT = 1u << 1, DOWN = 1u << 2, UP = 1u << 3, PLUS = 1u << 4, TWO = 1u << 8, ONE = 1u << 9, A = 1u << 11, MINUS = 1u << 12, SHAKE = 1u << 31 };
 enum : uint32_t { SCREEN_LEFT = UP, SCREEN_RIGHT = DOWN, SCREEN_UP = RIGHT, SCREEN_DOWN = LEFT };  // the remote lies on its side
-enum { PADS = 4 };
+enum { PADS = 7 };
 struct Pad { bool here; padData data; float roll; bool motion; } s_pad[PADS];  // roll: how far it leans to the right, -1 to 1
 int s_player[PADS], s_players;  // which controller each player holds
 bool s_started;
@@ -70,7 +70,7 @@ void update() {
         Pad& p = s_pad[i]; const bool here = info.status[i] & 1;
         if (here != p.here) { std::memset(&p, 0, sizeof p); p.here = here; ps3_log("[pad] controller %d is %s\n", i + 1, here ? "here" : "gone"); if (here) ioPadSetPortSetting(i, PAD_SETTINGS_SENSOR_ON); }
         if (!here) continue;
-        s_player[n++] = i;
+        if (n < 4) s_player[n++] = i;
         if (ioPadGetData(i, &now) == 0 && now.len > 0) p.data = now;  // a length of 0: nothing changed
         // SIXAXIS: X reads 512 level and about 113 more or less for one g, so leaning the controller reads as the sine of
         // its angle, which is what the Wii Remote gives the game. Slowed a little, as shaking hands move it too.
@@ -82,6 +82,10 @@ void update() {
         }
         if (taken) std::memset(&p.data, 0, sizeof p.data);
     }
+    // For testing: with a number in debug/players.txt there are that many players, those without a controller do what the first does
+    static int most = -1;
+    if (most < 0) { most = 0; if (FILE* f = std::fopen(PS3_USRDIR "/debug/players.txt", "r")) { if (std::fscanf(f, "%d", &most) != 1) most = 0; std::fclose(f); ps3_log("[pad] a test with %d players\n", most); } }
+    if (n) while (n < most && n < 4) { s_player[n] = s_player[0]; n++; }
     s_players = n;
     menuButtons();
 }
