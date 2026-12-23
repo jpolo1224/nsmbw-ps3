@@ -33,13 +33,13 @@ extern "C" void gx_overlay_end(void);
 
 namespace {
 // Behind the ring the game's commands go through (gx_front.cpp), where the renderer reads corners and textures from
-constexpr uint32_t CORNERS = 0x9C280000u, LIST_BYTES = 128u << 10, TEXTURES = 0x9C300000u, TEXTURES_END = 0x9C500000u;
+constexpr uint32_t CORNERS = 0x9C280000u, LIST_BYTES = 384u << 10, TEXTURES = 0x9C400000u, TEXTURES_END = 0x9C600000u;
 enum { LISTS = 4 };
 struct Corner { int16_t x, y; uint32_t color; uint16_t u, v; };  // the graphics chip reads it like this
 static_assert(sizeof(Corner) == 12);
 struct Texture { uint32_t at; uint16_t w, h; uint32_t format, black, white; };
 struct Batch { uint32_t texture, first, count; };
-struct List { Batch batch[512]; uint32_t batches; };
+struct List { Batch batch[1024]; uint32_t batches; };
 
 std::vector<Texture> s_textures(1);  // 0: no texture
 uint32_t s_free = TEXTURES;
@@ -80,7 +80,7 @@ void quad(ImTextureID t, ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, ImU32 col) {
 void ImDrawList::PushTextureID(ImTextureID t) { s_texture = t; }
 void ImDrawList::PopTextureID() { s_texture = 0; }
 void ImDrawList::PrimWriteVtx(ImVec2 p, ImVec2 uv, ImU32 c) {
-    if (VtxBuffer.Size >= MOST) return;
+    if (VtxBuffer.Size >= MOST) { static bool said; if (!said) { said = true; ps3_log("[menu] more to draw than there is room for\n"); } return; }
     if (VtxBuffer.Size % 4 == 0 && (s_batches.empty() || s_batches.back().texture != s_texture)) s_batches.push_back({s_texture, uint32_t(VtxBuffer.Size), 0});
     VtxBuffer.data[VtxBuffer.Size++] = {p, uv, c}; s_batches.back().count++; _VtxCurrentIdx++;
 }
@@ -180,7 +180,7 @@ ImTextureID aurora_imgui_add_texture_png(const void* png, size_t bytes, uint32_t
 // ---- the game's thread: a new list
 void overlay_draw_all();  // options_menu.cpp
 void overlay_tick() {
-    if (s_corners.empty()) { s_corners.resize(ImDrawList::MOST); s_draw.VtxBuffer.data = s_corners.data(); s_batches.reserve(512); }
+    if (s_corners.empty()) { s_corners.resize(ImDrawList::MOST); s_draw.VtxBuffer.data = s_corners.data(); s_batches.reserve(1024); }
     s_time += 1.0 / 60;
     s_draw.VtxBuffer.Size = 0; s_draw._VtxCurrentIdx = 0; s_batches.clear(); s_texture = 0;
     overlay_draw_all();
@@ -193,7 +193,7 @@ void overlay_tick() {
     const auto uv = [](float v) { return uint16_t(v < 0 ? 0 : v * 32768.0f); };
     for (uint32_t i = 0; i < n; i++) { const ImDrawVert& v = s_corners[i]; c[i] = {at(v.pos.x), at(v.pos.y), v.col, uv(v.uv.x), uv(v.uv.y)}; }
     List& l = s_list[k]; l.batches = 0;
-    for (const Batch& b : s_batches) { if (l.batches >= 512 || b.first >= n) break; l.batch[l.batches++] = {b.texture, b.first, (b.first + b.count > n ? n - b.first : b.count) & ~3u}; }
+    for (const Batch& b : s_batches) { if (l.batches >= 1024 || b.first >= n) break; l.batch[l.batches++] = {b.texture, b.first, (b.first + b.count > n ? n - b.first : b.count) & ~3u}; }
     s_newest.store(k, std::memory_order_release);
 }
 

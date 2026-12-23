@@ -11,7 +11,7 @@ using ImU32 = uint32_t;
 #define IM_COL32_WHITE 0xFFFFFFFFu
 struct ImDrawVert { ImVec2 pos, uv; ImU32 col; };
 struct ImDrawList {
-    enum { MOST = 2700 * 4 };
+    enum { MOST = 8192 * 4 };
     struct Verts { ImDrawVert* data; int Size = 0; ImDrawVert& operator[](int i) { return data[i]; } } VtxBuffer;
     unsigned _VtxCurrentIdx = 0;
     void PushTextureID(ImTextureID t);

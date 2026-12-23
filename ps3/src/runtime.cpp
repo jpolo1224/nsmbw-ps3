@@ -61,7 +61,7 @@ bool ps3_map_memory() {
     uint32_t got = 0;
     // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
     { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
-    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(0x9C000000u, 5u << 20);  // the last: gx_front.cpp
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(0x9C000000u, 6u << 20);  // the last: gx_front.cpp
 }
 
 // The word at every place the game's code can jump to holds where that code went.

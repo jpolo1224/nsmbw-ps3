@@ -73,3 +73,9 @@ W = "projects/nsmbw/native/nsmbw_wpad_overrides.cpp"
 patch(W, os.path.join(port, W),
     ("uint32_t g_connectedCount = 0;\n", "uint32_t g_connectedCount = 0;\nalignas(32) uint8_t s_commands[256 * 48];\nvoid EmptyCommandLists()\n{\n    for (uint32_t chan = 0; chan < 4; ++chan) for (uint32_t list : {0x160u, 0x5ECu}) {\n        const uint32_t at = kWpadCbStorageAddr + chan * kWpadCbStride + list;\n        Memory::Write8(at, 0); Memory::Write8(at + 1, 0);\n        Memory::Write32(at + 4, uint32_t(uintptr_t(s_commands + 128 * 48)));\n    }\n}\n"),
     ("    if (count == g_connectedCount) return;\n", "    EmptyCommandLists();\n    if (count == g_connectedCount) return;\n"))
+# The outline of the menu's letters from four sides rather than eight: at 2.2% of their size nobody can tell, and it is half the work
+M = "runtime/src/product/nsmbw_menu_draw.cpp"
+patch(M, os.path.join(port, M),
+      ("""{std::pair{-1, -1}, std::pair{0, -1}, std::pair{1, -1}, std::pair{-1, 0},
+                                    std::pair{1, 0}, std::pair{-1, 1}, std::pair{0, 1}, std::pair{1, 1}}""",
+       "{std::pair{-1, -1}, std::pair{1, -1}, std::pair{-1, 1}, std::pair{1, 1}}"))

@@ -21,7 +21,7 @@ extern u8 *g_renderer_arena;   /* set by renderer_glue before any draw */
 #define MKW_MEM2_FOLD   0x10000000u
 #define MKW_MEM2_BYTES  0x04000000u
 #define MKW_RING_FOLD   0x1C000000u   /* 0x9C000000: ps3/src/gx_front.cpp */
-#define MKW_RING_BYTES  0x00500000u  /* and behind it what the port draws itself: overlay.cpp */
+#define MKW_RING_BYTES  0x00600000u  /* and behind it what the port draws itself: overlay.cpp */
 
 DOL_INLINE u32 mem_fold(u32 ea) { return ea & 0x3FFFFFFFu; }
 

@@ -38,24 +38,24 @@ void readSet() {
 }
 int stick(unsigned v) { return int(v & 255) - 128; }
 void menuButtons() {
-    using namespace controls;
+    namespace menu = controls;  // by name: this file has directions of its own, those of the remote
     uint32_t now = 0;
     for (const Pad& p : s_pad) {
         if (!p.here || p.data.len <= 0) continue;
         const padData& d = p.data; const int x = stick(d.ANA_L_H), y = stick(d.ANA_L_V);
-        if (d.BTN_UP || y < -64) now |= UP;
-        if (d.BTN_DOWN || y > 64) now |= DOWN;
-        if (d.BTN_LEFT || x < -64) now |= LEFT;
-        if (d.BTN_RIGHT || x > 64) now |= RIGHT;
-        if (d.BTN_CROSS) now |= SELECT;
-        if (d.BTN_CIRCLE || d.BTN_START) now |= BACK;
-        if (d.BTN_L1) now |= TAB_LEFT;
-        if (d.BTN_R1) now |= TAB_RIGHT;
+        if (d.BTN_UP || y < -64) now |= menu::UP;
+        if (d.BTN_DOWN || y > 64) now |= menu::DOWN;
+        if (d.BTN_LEFT || x < -64) now |= menu::LEFT;
+        if (d.BTN_RIGHT || x > 64) now |= menu::RIGHT;
+        if (d.BTN_CROSS) now |= menu::SELECT;
+        if (d.BTN_CIRCLE || d.BTN_START) now |= menu::BACK;
+        if (d.BTN_L1) now |= menu::TAB_LEFT;
+        if (d.BTN_R1) now |= menu::TAB_RIGHT;
     }
     static int since;
     s_presses = now & ~s_held;
     since = now == s_held ? since + 1 : 0;
-    if (since >= 24 && since % 5 == 4) s_presses |= now & (UP | DOWN | LEFT | RIGHT);
+    if (since >= 24 && since % 5 == 4) s_presses |= now & (menu::UP | menu::DOWN | menu::LEFT | menu::RIGHT);
     s_held = now;
     if (overlay_menu_open()) s_blocked = true; else if (!now) s_blocked = false;
 }
