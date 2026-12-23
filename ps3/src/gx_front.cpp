@@ -45,6 +45,7 @@ extern uint32_t g_keep_used;
 void gx_render_texture_cost(char* out, unsigned n);
 extern uint64_t g_sg_count, g_sg_ticks[4];
 extern int g_light_report;
+double rsx_display_hz(void);
 void log_init(void);
 int32_t OS__DisableInterrupts_801a65ac();
 int32_t OS__RestoreInterrupts_801a65d4(int32_t);
@@ -177,12 +178,44 @@ void pictureDone() {
     }
     at = t; idle = s_idle; spu = g_spu_join_ticks; build = b; builds = g_sg_count; drawn = s_draws;
 }
+uint32_t s_skipBp[8] = {};  // the registers from 0x49 on, for a copy
+// A picture that takes longer than its refresh would slow the whole game down. So once the time lost adds up, a picture is
+// left out: its commands are read, but nothing is drawn or copied, and the game goes on at its own speed. The game also
+// makes textures by drawing (light, coins); one picture without them only leaves those as they were. That holds as long
+// as every picture makes the same ones, so nothing is left out until this has been so for a while. And it only helps
+// where the drawing is what takes long, not the game.
+struct { bool now; unsigned row, same; int64_t late; uint32_t copies, wereCopies, hash, wasHash[2]; uint64_t at, idle, count; bool slow; } s_skip;
+void skipCopy(uint32_t w) {
+    const uint32_t* const b = s_skipBp;  // where from, how large, where to
+    for (const uint32_t v : {b[0x49 - 0x49], b[0x4A - 0x49], b[0x4B - 0x49], b[0x4D - 0x49], w}) s_skip.hash = (s_skip.hash ^ v) * 16777619u;
+    s_skip.copies++;
+}
+void skipPicture() {
+    const uint64_t t = ticks(); const double hz = rsx_display_hz();
+    const int64_t refresh = int64_t(79800000.0 / (hz > 0.0 ? hz : 59.94)), took = int64_t(t - s_skip.at);
+    if (!s_skip.now) s_skip.slow = took - int64_t(s_idle - s_skip.idle) > refresh * 9 / 10;
+    s_skip.at = t; s_skip.idle = s_idle;
+    s_skip.same = (s_skip.hash == s_skip.wasHash[0] || s_skip.hash == s_skip.wasHash[1]) && s_skip.copies == s_skip.wereCopies ? s_skip.same + 1 : 0;
+    s_skip.wasHash[1] = s_skip.wasHash[0]; s_skip.wasHash[0] = s_skip.hash; s_skip.wereCopies = s_skip.copies; s_skip.hash = 0; s_skip.copies = 0;
+    s_skip.late += took - refresh;
+    if (s_skip.late < 0) s_skip.late = 0;
+    if (s_skip.late > refresh * 2) s_skip.late = refresh * 2;
+    if (s_skip.now) s_skip.count++;
+    s_skip.row = s_skip.now ? s_skip.row + 1 : 0;
+    s_skip.now = s_skip.slow && s_skip.same >= 10 && (s_skip.row == 0 ? s_skip.late > refresh * 6 / 10 : s_skip.row == 1 && s_skip.late > refresh);
+}
 uint64_t s_gameJoin;
 void joinForGame() { const unsigned long long t = g_spu_join_ticks; spu_vtx_join(); s_gameJoin += g_spu_join_ticks - t; }
 void loadBp(uint32_t w) {
-    if (w >> 24 == 0x52 && (w & 0x4000)) overlay_play();
+    if (w >> 24 >= 0x49 && w >> 24 < 0x51) s_skipBp[(w >> 24) - 0x49] = w;
+    if (w >> 24 == 0x52) {
+        const bool shown = w & 0x4000;
+        if (!shown) skipCopy(w);
+        if (!s_skip.now) { if (shown) overlay_play(); s_sink->load_bp(s_sink->ctx, w); }
+        if (shown) { pictureDone(); skipPicture(); }
+        return;
+    }
     s_sink->load_bp(s_sink->ctx, w);
-    if (w >> 24 == 0x52 && (w & 0x4000)) pictureDone();
     switch (w >> 24) {
         case 0x45: if (w & 2) { joinForGame(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
         case 0x47: case 0x48:
@@ -216,9 +249,9 @@ size_t parse(const uint8_t* const start, size_t n, bool list) {
                     if (size_t(end - q) < t2 || corners + c2 > 4096 || index + i2 > 8192 || size_t(q + t2 - p) > 60u * 1024 || prims >= 4096) break;
                     q += t2; stop = q; prims++; corners += c2; index += i2;
                 }
-                if (prims > 1) { s_sink->draw_run(s_sink->ctx, vat, p, uint32_t(stop - p), prims, corners, index, size); s_draws += prims; p = stop; continue; }
+                if (prims > 1) { if (!s_skip.now) s_sink->draw_run(s_sink->ctx, vat, p, uint32_t(stop - p), prims, corners, index, size); s_draws += prims; p = stop; continue; }
             }
-            s_sink->draw(s_sink->ctx, op & 0xF8, vat, uint16_t(count), p + 3, size);
+            if (!s_skip.now) s_sink->draw(s_sink->ctx, op & 0xF8, vat, uint16_t(count), p + 3, size);
             s_draws++; p += total; continue;
         }
         switch (op) {
@@ -292,6 +325,7 @@ void housekeeping() {
         std::memcpy(kept, k, sizeof kept);
         std::memcpy(was, now, sizeof was); n0 = frames;
     }
+    { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
     s_slow = {}; s_over20 = s_over30 = 0;
     if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
     static unsigned reports;
