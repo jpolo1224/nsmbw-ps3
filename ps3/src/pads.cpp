@@ -5,6 +5,7 @@
 #include "overlay.h"
 #include "memory.h"
 #include "nsmbw_va.h"
+#include "hle_stubs.h"
 #include <cstring>
 #include <io/pad.h>
 #include <cstdio>
@@ -60,6 +61,21 @@ void menuButtons() {
     if (overlay_menu_open()) s_blocked = true; else if (!now) s_blocked = false;
 }
 
+// The game turns a Wii Remote's motor on and off; it only has the one strength
+bool s_rumble[controls::PLAYERS];
+void rumble(bool quiet) {
+    static uint8_t now[PADS]; static bool said;
+    uint8_t want[PADS] = {};
+    if (!quiet && !overlay_menu_open()) for (int p = s_players - 1; p >= 0; p--) if (s_rumble[p]) want[s_player[p]] = 1;
+    for (int i = 0; i < PADS; i++) {
+        if (!s_pad[i].here) { now[i] = 0; continue; }
+        if (want[i] == now[i]) continue;
+        padActParam a; std::memset(&a, 0, sizeof a); a.small_motor = want[i]; a.large_motor = want[i] ? 160 : 0;
+        const uint32_t rc = ioPadSetActDirect(i, &a);
+        if (!said) { said = true; ps3_log("[pad] rumble on controller %d: %x\n", i + 1, rc); }
+        now[i] = want[i];
+    }
+}
 void update() {
     if (!s_started) { s_started = true; ps3_log("[pad] controllers: %x\n", ioPadInit(7)); readSet(); }
     static padInfo info; static padData now;
@@ -88,6 +104,7 @@ void update() {
     if (n) while (n < most && n < 4) { s_player[n] = s_player[0]; n++; }
     s_players = n;
     menuButtons();
+    rumble(taken);
 }
 const padData* held(uint32_t player) {
     if (player >= uint32_t(s_players)) return nullptr;
@@ -139,7 +156,10 @@ void save() {
 }
 }
 
-extern "C" uint32_t NsmbwControlsPlayerCount() { update(); place(); overlay_tick(); return s_players ? s_players : 1; }  // called once a picture, first
+extern "C" void WPADControlMotor_PS3(int32_t chan, uint32_t on) { if (uint32_t(chan) < controls::PLAYERS) s_rumble[chan] = on == 1; }
+PPC_NATIVE_OVERRIDE_VOID(801E1620, WPADControlMotor_PS3, (int32_t chan, uint32_t on), (chan, on));
+extern "C" void ps3_test_levels();
+extern "C" uint32_t NsmbwControlsPlayerCount() { update(); place(); ps3_test_levels(); overlay_tick(); return s_players ? s_players : 1; }  // called once a picture, first
 extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
     const padData* d = held(player);
     if (!d || s_blocked || overlay_menu_open()) return 0;
