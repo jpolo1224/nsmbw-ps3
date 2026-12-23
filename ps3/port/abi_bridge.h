@@ -59,7 +59,14 @@ struct NativeRegistrar : NativeFunction {
 };
 #define MKW_DETAIL_CAT(a, b) a##b
 #define MKW_DETAIL_MAKE_UNIQUE(a, b) MKW_DETAIL_CAT(a, b)
+// .hle_list: the addresses, for tools/lift, which has to know where the game's code goes to ours
+#if defined(__PPU__)
+#define PS3_HLE_ADDRESS(address, n) __attribute__((used, section(".hle_list"))) static const uint32_t MKW_DETAIL_MAKE_UNIQUE(s_hle_address_, n) = (address);
+#else
+#define PS3_HLE_ADDRESS(address, n)
+#endif
 #define REGISTER_NATIVE_FUNCTION_AS(address, fn, pretty) \
+    PS3_HLE_ADDRESS(NSMBW_VA_HOOK(address), __COUNTER__) \
     static NativeRegistrar MKW_DETAIL_MAKE_UNIQUE(s_native_, __COUNTER__)(NSMBW_VA_HOOK(address), pretty, &AbiRawCpuThunk<&fn>::Invoke);
 #define REGISTER_NATIVE_FUNCTION(address, fn) REGISTER_NATIVE_FUNCTION_AS(address, fn, #fn)
 
