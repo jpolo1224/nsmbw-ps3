@@ -76,7 +76,8 @@ FUNC ps3_hle_entry
     ld r0, T1(r13)
     stw r0, AT+G(1)(r1)
     std r0, 0(r1)
-    li r0, 0
+    lis r0, 0x8043
+    ori r0, r0, 0x3080            /* the game's second small data area, which our functions may read */
     stw r0, AT+G(2)(r1)
     mflr r0
     stw r0, AT+X_LR(r1)
