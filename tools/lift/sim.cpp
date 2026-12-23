@@ -134,6 +134,8 @@ struct Run {
         D i(w); Cpu& c = h; u32 next = pch + 4; u64 junk = mix(gw.size() * 77 + pch) << 32; auto R = [&](int r) { return c.r[r]; }; s64 imm = i.imm;
         auto rec = [&](u64 v) { if (i.rc) Both::cr(c, 0, s64(v) < 0 ? 8 : v ? 4 : 2); };
         auto put = [&](u64 a, int n, u64 v) { hmem(a); hm.put(u32(a), n, v); u32 q = u32(a); if (q >= ctx::AT && q < ctx::AT + ctx::SIZE) return; if (q >= 0x91000000u && q < 0x91100000u) q = 0xCC008000u; hw.push_back({q, n, v}); };
+        // a PS3 stops the program at a float that is not at a multiple of 4
+        auto even = [&](u64 a) { if (a >= 0x91000000u && a < 0x91100000u && a & 3) throw Bad{"alignment"}; };
         auto load = [&](int op, int d, u64 a) { hmem(a); u32 e = u32(a); switch (op & ~1) { case 32: c.r[d] = hm.get(e, 4); break; case 34: c.r[d] = hm.get(e, 1); break; case 40: c.r[d] = hm.get(e, 2); break; case 42: c.r[d] = s64(int16_t(hm.get(e, 2))); break; case 48: c.f[d] = nan1(fl(u32(hm.get(e, 4)))); break; case 50: c.f[d] = dbl(hm.get(e, 8)); break; default: throw Bad{"load"}; } };
         auto adc = [&](u64 a, u64 b, int ci) { __uint128_t s = (__uint128_t)a + b + ci; c.ca = int(s >> 64); return u64(s); };
         switch (i.op) {
@@ -148,7 +150,7 @@ struct Run {
         case 28: case 29: { u64 v = R(i.d) & (i.op == 28 ? w & 0xFFFF : u64(w & 0xFFFF) << 16); c.r[i.a] = v; Both::cr(c, 0, s64(v) < 0 ? 8 : v ? 4 : 2); break; }
         case 30: if ((w & 0xFFFF) != 0x0020) throw Bad{"rld"}; c.r[i.a] = u32(R(i.d)); break;
         case 32: case 33: case 34: case 35: case 40: case 41: case 42: case 43: case 48: case 49: case 50: case 51: { u64 a = (i.a ? R(i.a) : 0) + imm; load(i.op, i.d, a); if (i.op & 1) c.r[i.a] = a; break; }
-        case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: { u64 a = (i.a ? R(i.a) : 0) + imm; switch (i.op & ~1) { case 36: put(a, 4, u32(R(i.d))); break; case 38: put(a, 1, R(i.d) & 255); break; case 44: put(a, 2, R(i.d) & 0xFFFF); break; case 52: put(a, 4, fb(float(c.f[i.d]))); break; default: put(a, 8, bits(c.f[i.d])); } if (i.op & 1) c.r[i.a] = a; break; }
+        case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: { u64 a = (i.a ? R(i.a) : 0) + imm; switch (i.op & ~1) { case 36: put(a, 4, u32(R(i.d))); break; case 38: put(a, 1, R(i.d) & 255); break; case 44: put(a, 2, R(i.d) & 0xFFFF); break; case 52: even(a); put(a, 4, fb(float(c.f[i.d]))); break; default: even(a); put(a, 8, bits(c.f[i.d])); } if (i.op & 1) c.r[i.a] = a; break; }
         case 46: { u64 a = R(i.a) + imm; for (int r = i.d; r < 32; r++, a += 4) load(32, r, a); break; } case 47: { u64 a = R(i.a) + imm; for (int r = i.d; r < 32; r++, a += 4) put(a, 4, u32(R(r))); break; }
         case 58: if (w & 3 || R(i.a) & 7) throw Bad{"ld"}; c.r[i.d] = hm.get(u32(hmem(R(i.a) + imm)), 8); break;
         case 62: { u64 a = R(i.a) + imm; if (w & 3) throw Bad{"std"}; hmem(a); hm.put(u32(a), 8, R(i.d)); break; }
@@ -176,7 +178,7 @@ struct Run {
         u64 q = seed; auto rnd = [&] { return q = mix(q); };
         for (int r = 0; r < 32; r++) { u64 k = rnd(); u32 v; switch (k & 7) { case 0: case 1: case 2: case 3: v = 0x80D00000u + (u32(k >> 8) & 0x3FFFC); break; case 4: v = u32(k >> 8) & 0x3F; break; case 5: v = -(u32(k >> 8) & 0x3F); break; case 6: v = 0; break; default: v = u32(k >> 16); } g.r[r] = v; h.r[r] = rnd() << 32 | v; g.f[r] = h.f[r] = g.p[r] = double(float(int(rnd() & 0xFFFF) - 0x8000) / 32.f); hm.put(ctx::AT + 8 * r, 8, bits(g.p[r])); }
         g.r[1] = h.r[1] = 0x80DF0000u; g.r[13] = h.r[13] = game::SDA; g.r[2] = game::SDA2; g.cr = h.cr = u32(rnd()); g.ca = h.ca = rnd() & 1; g.ctr = h.ctr = u32(rnd() & 63) + 1;
-        g.lr = 0x80000100u; h.lr = 0xF000; hm.put(game::SDA + ctx::FIFO, 4, 0x91000000u); hm.put(game::SDA + ctx::ONE, 4, 0x3F800000u); hm.put(game::SDA + ctx::TRAP, 4, 0xE000);
+        g.lr = 0x80000100u; h.lr = 0xF000; hm.put(game::SDA + ctx::FIFO, 4, 0x91000003u); hm.put(game::SDA + ctx::ONE, 4, 0x3F800000u); hm.put(game::SDA + ctx::TRAP, 4, 0xE000);
         // jumps through a register find their way in the game's code area; only ours reads it there
         int k = L.at(start); u32 pc = start; pch = HB + L.ins[k].host; int steps = 0;
         u32 lastlr = 0; (void)lastlr;

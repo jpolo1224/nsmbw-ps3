@@ -175,6 +175,9 @@ void Lift::run() {
             return a;
         };
         auto single = [&](int d) { if (live[k] >> d & 1) { E(stfd(d, ctx::PS1 + 8 * d)); note("second half filled"); } };
+        // floats go to the graphics fifo as whole numbers: it is packed, and a PS3 stops at a float that is not at a multiple of 4
+        auto floats = [&](int n) { E(st(31, ctx::SPILL + 8)); E(Df(32, 2, 13, ctx::FIFO)); for (int q = 0; q < n; q++) { E(Df(32, 31, 13, ctx::SPILL + 4 * q)); E(Df(36, 31, 2, 4 * q)); }
+            E(ld(31, ctx::SPILL + 8)); E(Df(14, 2, 2, 4 * n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); };
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
         // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
         auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
@@ -248,7 +251,9 @@ void Lift::run() {
             if (!fl) { bool h = i.op == 32 && holds(fixed(i.a, i.imm)); set(i.d, true, i.op < 42); if (h) s.near |= 1u << i.d; } else if (i.op < 50) single(i.d); break; }
         case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: {
             int d = i.imm; bool up = i.op & 1;
-            if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : i.op == 54 ? 8 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); E(Df(32, 2, 13, ctx::FIFO)); E(Df(i.op, i.d, 2, 0)); E(Df(14, 2, 2, n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
+            if (fifo(i.a, d) && i.op == 54) bad("double to the fifo");
+            if (fifo(i.a, d) && i.op == 52) { E(Df(52, i.d, 13, ctx::SPILL)); floats(1); break; }
+            if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); E(Df(32, 2, 13, ctx::FIFO)); E(Df(i.op, i.d, 2, 0)); E(Df(14, 2, 2, n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
             if (hw(i.a, d)) { hwtrap(i.a); if (up) { set(i.a, true, true); sum_to = i.a; } break; }
             if (i.op == 36 && close(i.d)) if (u32 e = fixed(i.a, d)) grew |= keeps.insert(e).second;
             if (i.op < 48 && i.d == 2) { if (i.a == 2 || up) bad("r2 stored"); int b = base(i.a, d); uses2(2); E(Df(i.op, 2, b, d)); break; }
@@ -260,8 +265,8 @@ void Lift::run() {
             if (save[k]) { E(ldq ? Df(58, 2, 1, d) : ld(2, ctx::PS1 + 8 * i.d)); E(ldq ? st(2, ctx::PS1 + 8 * i.d) : Df(62, 2, 1, d)); note("whole float kept"); break; }
             if (g) { if (!ldq && fifo(i.a, d)) bad("packed store to the fifo"); if (hw(i.a, d)) bad("pair to the hardware"); if (i.a != 1 && i.a != 2 && i.a != 13) need(i.a); trap(ldq ? "packed load" : "packed store"); if (up) set(i.a, true); break; }
             if (!ldq && fifo(i.a, d)) {
-                E(Df(32, 2, 13, ctx::FIFO)); E(Df(52, i.d, 2, 0)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, 2, 4)); E(lfd(i.d, ctx::SPILL)); }
-                E(Df(14, 2, 2, one ? 4 : 8)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
+                E(Df(52, i.d, 13, ctx::SPILL)); if (!one) { E(stfd(i.d, ctx::SPILL + 16)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, 13, ctx::SPILL + 4)); E(lfd(i.d, ctx::SPILL + 16)); }
+                floats(one ? 1 : 2); break; }
             if (hw(i.a, d)) bad("pair to the hardware"); int b = base(i.a, d);
             if (ldq) { if (one) { E(Df(48, i.d, 13, ctx::ONE)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } else { E(Df(48, i.d, b, d + 4)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } E(Df(48, i.d, b, d)); }
             else { E(Df(52, i.d, b, d)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, b, d + 4)); E(lfd(i.d, ctx::SPILL)); } }
