@@ -678,6 +678,12 @@ static u32 s_efb_w = 640, s_efb_h = 480;
 
 static float efb_sx(void) { return (float)g_rsx.width  / (float)s_efb_w; }
 static float efb_sy(void) { return (float)g_rsx.height / (float)s_efb_h; }
+/* The rows below the picture, where NSMBW draws its twenty light pictures, 32
+ * columns each, side by side. With three pixels to a column (1080p) all that
+ * lay past a picture's first 32 or 64 pixels came out black on copying, unless
+ * it began at a high power of two. So these rows keep a whole power of two to
+ * the column, at any size of the picture, as they had at 720p. */
+static float efb_sx_at(int y) { return y < s_efb_h ? efb_sx() : g_rsx.width >= 1280u ? 2.0f : 1.0f; }
 
 /* ------------------------------------------------------------------ */
 /* Viewport and scissor                                                 */
@@ -745,7 +751,7 @@ static void apply_view_state(gcmContextData *c, const GXState *g)
     float fh = xf->viewport_scale[1] * -2.0f;
     float fx = xf->viewport_offset[0] - 342.0f - xf->viewport_scale[0];
     float fy = xf->viewport_offset[1] - 342.0f + xf->viewport_scale[1];
-    float sx = efb_sx(), sy = efb_sy();
+    float sx = efb_sx_at((int)(fy + 0.5f)), sy = efb_sy();
     int vx, vy, vw, vh, sx0, sy0, sw, sh;
     int ux, uy, uw, uh;             /* the unclipped viewport, surface px */
 
@@ -788,6 +794,7 @@ static void apply_view_state(gcmContextData *c, const GXState *g)
         int r = bp->scissor_right  - bp->scissor_offset_x;
         int b = bp->scissor_bottom - bp->scissor_offset_y;
         if (r < l || b < t) { l = t = 0; r = b = -1; }
+        if (t >= s_efb_h) sx = efb_sx_at(t);
         sx0 = clampi((int)((float)l * sx + 0.5f), 0, (int)rsx_efb_width());
         sy0 = clampi((int)((float)t * sy + 0.5f), 0, (int)rsx_efb_height());
         sw  = clampi((int)((float)(r - l + 1) * sx + 0.5f), 0,
@@ -963,7 +970,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
      * screen art goes through such a copy, and the double LINEAR resample is
      * the blur. At fb density the blit is 1:1 and the later draw is 1:1. */
     {
-        float sxd = efb_sx(), syd = efb_sy();
+        float sxd = efb_sx_at(copy->src_y), syd = efb_sy();
         u32 dw = (u32)((float)e->width  * sxd + 0.5f);
         u32 dh = (u32)((float)e->height * syd + 0.5f);
         if (dw < 1) dw = 1;
@@ -998,7 +1005,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     sf->height = sf->store_h;
 
     /* Source rectangle, EFB pixels -> render-target pixels. */
-    sx = efb_sx(); sy = efb_sy();
+    sx = efb_sx_at(copy->src_y); sy = efb_sy();
     src_x = (float)copy->src_x * sx;
     src_y = (float)copy->src_y * sy;
     src_w = (float)copy->width  * sx;
@@ -1211,7 +1218,7 @@ static void efb_copy_clear(const BPCopy *copy, const GXState *g)
      * later draw into the same EFB rectangle cover the same pixels. Truncating
      * here cleared one column and row more than Mario Kart's restore of the
      * bloom scratch corner redraws, leaving a dark box edge on screen. */
-    sx = efb_sx(); sy = efb_sy();
+    sx = efb_sx_at(copy->src_y); sy = efb_sy();
     x = (int)((float)copy->src_x * sx + 0.5f);
     y = (int)((float)copy->src_y * sy + 0.5f);
     w = (int)((float)copy->width  * sx + 0.5f);
