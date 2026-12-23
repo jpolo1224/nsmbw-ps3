@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""patch_port.py <port> <include folder>: the few headers of the PC port that need another line on the PS3."""
+import os, sys
+port, out = sys.argv[1:3]
+def patch(src, dst, *changes):
+    s = open(os.path.join(port, src), encoding="utf-8").read()
+    for a, b in changes:
+        if s.count(a) != 1: sys.exit(f"{src}: expected once: {a!r}")
+        s = s.replace(a, b)
+    dst = os.path.join(out, dst); os.makedirs(os.path.dirname(dst), exist_ok=True)
+    open(dst, "w", encoding="utf-8").write(s)
+# GCC does not overload a C function
+patch("aurora-main/include/dolphin/gx/GXGeometry.h", "aurora_include/dolphin/gx/GXGeometry.h",
+    ("u32 size, u8 stride, bool le);", "u32 size, u8 stride, bool le = false);"),
+    ("static inline void GXSetArray(GXAttr attr, const void* data, u32 size, u8 stride) {\n  GXSetArray(attr, data, size, stride, false);\n}\n", ""))
+# The library has no random source for the PS3: the console's own takes its place
+patch("runtime/include/wii_es_crypto.h", "wii_es_crypto.h",
+    ("namespace WiiEsCrypto {\n", """extern "C" uint32_t sysGetRandomNumber(void* data, uint64_t size);
+namespace WiiEsCrypto {
+struct ConsoleRandom : CryptoPP::RandomNumberGenerator {
+    void GenerateBlock(CryptoPP::byte* out, size_t size) override {
+        while (size) {
+            const size_t n = size < 4096 ? size : 4096;
+            if (sysGetRandomNumber(out, n) != 0) throw std::runtime_error("no random numbers from the console");
+            out += n; size -= n;
+        }
+    }
+};
+"""),
+    ("thread_local CryptoPP::AutoSeededRandomPool random;", "ConsoleRandom random;"))

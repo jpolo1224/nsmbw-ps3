@@ -7,6 +7,12 @@
 #include <cstdio>
 #include <cstdlib>
 
+// The port compiles its files in groups, so one of them uses these without a declaration
+extern "C" void GX__ClearVtxDesc_8016dc34();
+extern "C" void GX__SetVtxDesc_8016d3a4(uint32_t a, uint32_t t);
+extern "C" void GX__SetVtxAttrFmt_8016dc68(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr);
+extern "C" void GX__Begin_8016f0f0(uint32_t t, uint32_t vf, uint32_t nv);
+
 // VI Utils
 void VI_HLE_ForceRetrace(CpuContext* ctx);
 void VI_HLE_PollRetrace(CpuContext* ctx);

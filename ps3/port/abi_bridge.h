@@ -70,6 +70,8 @@ struct NativeRegistrar : NativeFunction {
     static NativeRegistrar MKW_DETAIL_MAKE_UNIQUE(s_native_, __COUNTER__)(NSMBW_VA_HOOK(address), pretty, &AbiRawCpuThunk<&fn>::Invoke);
 #define REGISTER_NATIVE_FUNCTION(address, fn) REGISTER_NATIVE_FUNCTION_AS(address, fn, #fn)
 
+#define REGISTER_TRANSLATED_FUNCTION(address, fn) REGISTER_NATIVE_FUNCTION(address, fn)
+
 // What a few of the port's functions ask before they call into the game.
 enum class FunctionKind : uint8_t { BaseTranslated = 0, ModTranslated = 1, Native = 2 };
 struct TranslatedFunctionInfo { uint32_t address = 0; const char* name = ""; FunctionKind kind = FunctionKind::BaseTranslated; void (*rawCpuInvoker)(CpuContext*) = nullptr; };

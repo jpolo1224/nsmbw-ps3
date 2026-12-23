@@ -2,7 +2,7 @@ name: survey
 # Our headers and the PC port's public source with the PS3 compiler. Nothing from a disc is here.
 on:
   push:
-    paths: ['ps3/**', 'tools/survey_port.sh', '.github/workflows/survey.yml']
+    paths: ['ps3/**', 'tools/survey_port.sh', 'tools/patch_port.py', '.github/workflows/survey.yml']
   workflow_dispatch:
 jobs:
   survey:
@@ -12,12 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Port's source
         run: |
-          (apt-get update -qq && apt-get install -y -qq git) 2>&1 | tail -1
+          (apt-get update -qq && apt-get install -y -qq git python3) 2>&1 | tail -1
           git config --global --add safe.directory '*'
           git init -q ext/NSMBWiicompiled && cd ext/NSMBWiicompiled
           git fetch -q --depth 1 https://github.com/ral1009/NSMBWiicompiled ca7d037ffb801ad79e480d8dbda2c2a6643fc06d && git checkout -q FETCH_HEAD
       - name: Compile
         shell: bash
         run: |
-          export CXX=$PS3DEV/ppu/bin/ppu-g++ JOBS=$(nproc) TOP=60 EXTRA="-mcpu=cell -include $PWD/ps3/compat/ps3compat.h -include $PWD/ps3/compat/ps3_mutex.hpp -I$PWD/ps3/compat -I$PSL1GHT/ppu/include -I$PS3DEV/portlibs/ppu/include -DLLONG_MAX=__LONG_LONG_MAX__ -DLLONG_MIN=-__LONG_LONG_MAX__-1LL -DULLONG_MAX=__LONG_LONG_MAX__*2ULL+1ULL"
+          export CXX=$PS3DEV/ppu/bin/ppu-g++ JOBS=$(nproc) TOP=60 EXTRA="-mcpu=cell -include $PWD/ps3/compat/ps3compat.h -include $PWD/ps3/compat/ps3_mutex.hpp -include $PWD/ps3/compat/port_compat.hpp -I$PWD/ps3/compat -I$PSL1GHT/ppu/include -I$PS3DEV/portlibs/ppu/include -DLLONG_MAX=__LONG_LONG_MAX__ -DLLONG_MIN=-__LONG_LONG_MAX__-1LL -DULLONG_MAX=__LONG_LONG_MAX__*2ULL+1ULL"
           bash tools/survey_port.sh; grep FAIL build/survey/result | head -150; cat build/survey/err/*.txt | grep 'error:' | sort -u | head -150 || true
