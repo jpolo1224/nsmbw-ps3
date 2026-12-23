@@ -23,6 +23,8 @@ link || true
 problems > "$O/missing.txt"
 grep -oE "undefined reference to .*" "$O/missing.txt" | sed -E "s/.*\`(.*)'.*/\1/" | sed 's/^\.//' | sort -u > "$O/names.txt" || true
 grep -v "undefined reference" "$O/missing.txt" || true
+# A stand-in can only return a number: one for a function that returns a text or a path would hand out garbage
+if grep "B5cxx11" "$O/names.txt"; then echo "these have to be written first"; exit 1; fi
 # What has no PS3 version yet: functions that say so in the log once and return 0, and empty data
 python3 -I - "$O/names.txt" > "$O/missing.s" <<'P'
 import sys

@@ -5,6 +5,10 @@
 #include "runtime_config.h"
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include "ps3_runtime.h"
+
+std::filesystem::path NsmbwDataDirPath() { return PS3_USRDIR "/data"; }  // where a player's own pictures would be
 
 namespace settings_overlay::settings {
 namespace C = RuntimeConfigFile;
