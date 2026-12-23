@@ -165,6 +165,8 @@ void Lift::run() {
 
         if (emit) { auto h = hle.find(pc); if (h != hle.end()) { E(Df(32, 2, 13, ctx::HLE)); E(mts(2, 9)); E(Df(14, 2, 0, h->second)); E(0x4E800420); note("our function"); } }
 
+        if (pc == game::REAL_MODE) { if (w != 0x5463003Eu && w != 0x546300BEu) bad("the switch of the processor's mode is elsewhere"); E(0x4E800020); note("address translation left alone"); }
+
         switch (i.op) {
         case 3: E(w); break;  // twi
         case 7: E(w); set(i.d, false); break;

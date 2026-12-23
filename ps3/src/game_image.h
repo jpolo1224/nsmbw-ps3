@@ -21,6 +21,9 @@ constexpr Range LOCKED_CACHE_USERS[] = {{0x801AC5D0u, 0x801AC710u}, {0x80250230u
 // The game wipes the unused part of its main stack when it sets up threads. What our code and the game's share lies at the
 // bottom of that stack (tools/lift/lift.h), so the stack ends above it: the place that makes the address, and the new end.
 constexpr uint32_t STACK_END_AT = 0x801B491Cu, STACK_END = 0x80430A3Cu, WII_STACK_END = 0x8042FC3Cu;
+// Runs a function with the processor's address translation off. The game only does it to set that translation up, which
+// on a PS3 is the console's own business: it returns at once.
+constexpr uint32_t REAL_MODE = 0x801B2BC0u;
 
 struct Image {
     uint8_t* mem;          // stands for MEM1
