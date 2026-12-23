@@ -9,6 +9,14 @@
 #include <optional>
 #include <vector>
 
+// The PC port's options, as the game itself has them: it stops while a player changes size, and players bump into each other
+namespace settings_overlay::settings {
+bool PowerUpFreeze() noexcept { return true; }
+bool PlayerCollision() noexcept { return true; }
+bool InfiniteLives() noexcept { return false; }
+bool UnlimitedTime() noexcept { return false; }
+}
+
 // Mods from outside the disc: none
 namespace RuntimeRiivolution {
 const std::vector<Overlay>& Overlays() { static const std::vector<Overlay> none; return none; }
