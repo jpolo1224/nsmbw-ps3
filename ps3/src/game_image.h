@@ -1,0 +1,33 @@
+// The game's code files as the Wii has them in memory: main.dol and the four modules from the player's disc.
+// The same code runs on the PS3 and in the tools on a computer.
+#pragma once
+#include <cstdint>
+#include <cstddef>
+
+namespace game {
+constexpr uint32_t MEM1 = 0x80000000u, IMAGE_END = 0x80B90000u;  // everything the files fill lies in this range
+
+struct Range { uint32_t from, to; };
+struct Module { const char* name; uint32_t base; };
+// US revision 2: where the game's own loader puts them
+constexpr Module modules[4] = {{"d_profileNP", 0x80768500u}, {"d_basesNP", 0x8076D6C0u}, {"d_enemiesNP", 0x809A2CE0u}, {"d_en_bossNP", 0x80B1C960u}};
+constexpr uint32_t ENTRY = 0x80004050u, SDA = 0x8042F680u, SDA2 = 0x80433080u;
+
+struct Image {
+    uint8_t* mem;          // stands for MEM1
+    Range code[8]; int codes = 0;
+    Range bss[8]; int bsses = 0;
+    // called for every word a module's relocations fill with an address
+    void (*pointer)(void* user, uint32_t at, uint32_t value) = nullptr; void* user = nullptr;
+    const char* error = nullptr;
+};
+inline uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+inline uint32_t be16(const uint8_t* p) { return uint32_t(p[0]) << 8 | p[1]; }
+inline void put32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+inline void put16(uint8_t* p, uint32_t v) { p[0] = v >> 8; p[1] = v; }
+
+uint32_t lz_size(const uint8_t* in, size_t n);                             // 0: not packed this way
+bool lz_unpack(const uint8_t* in, size_t n, uint8_t* out, size_t size);
+bool load_dol(Image& im, const uint8_t* dol, size_t n);
+bool load_modules(Image& im, const uint8_t* const rel[4], const size_t n[4]);  // all four at once: they point at each other
+}

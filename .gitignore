@@ -1,0 +1,14 @@
+disc/
+tools-local/
+ext/
+out/
+build/
+*.rvz
+*.iso
+*.wbfs
+*.dol
+*.rel
+*.pkg
+*.elf
+.DS_Store
+__pycache__/
