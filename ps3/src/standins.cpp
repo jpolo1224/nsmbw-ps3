@@ -72,3 +72,26 @@ u32 GXGetTexBufferSize(u16 width, u16 height, u32 format, GXBool mipmap, u8 maxL
     return total;
 }
 }
+
+// The library's own copy opens files in a way the console's C library does not have
+#include <filesystem>
+#include <memory>
+#include <system_error>
+#include <errno.h>
+extern "C" bool __wrap__ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsERSt10error_code(
+    const std::filesystem::path& from, const std::filesystem::path& to, std::filesystem::copy_options o, std::error_code& ec) {
+    using C = std::filesystem::copy_options;
+    ec.clear();
+    if ((o & (C::overwrite_existing | C::update_existing)) == C::none)
+        if (FILE* f = fopen(to.c_str(), "rb")) { fclose(f); if ((o & C::skip_existing) == C::none) ec = std::make_error_code(std::errc::file_exists); return false; }
+    auto fail = [&] { ec = std::error_code(errno ? errno : EIO, std::generic_category()); return false; };
+    errno = 0;
+    FILE* in = fopen(from.c_str(), "rb"); if (!in) return fail();
+    FILE* out = fopen(to.c_str(), "wb"); if (!out) { fail(); fclose(in); return false; }
+    std::unique_ptr<char[]> buf(new char[32768]); size_t n; bool ok = true;
+    while (ok && (n = fread(buf.get(), 1, 32768, in)) > 0) ok = fwrite(buf.get(), 1, n, out) == n;
+    ok = ok && !ferror(in); if (!ok) fail();
+    fclose(in); if (fclose(out) != 0 && ok) { ok = false; fail(); }
+    if (!ok) { std::remove(to.c_str()); if (!ec) ec = std::make_error_code(std::errc::io_error); }
+    return ok;
+}

@@ -16,7 +16,7 @@ LIBS="-lstdc++ -lc -lm -lrt -lrsx -lgcm_sys -lio -laudio -lnetctl -lnet -lsysmod
 # The toolkit's glob() setup asks for memory, and has the same turn as the C library's lock setup, which has to come first
 ( cd "$O" && "$B-ar" x "$L/librt.a" globfile.o && "$B-objcopy" --rename-section .ctors.65430=.ctors.65000 globfile.o && mv globfile.o o/ )
 SPRX=; [ -f "$L/lv2-sprx.o" ] && SPRX=$L/lv2-sprx.o
-link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename --wrap=__librt_readdir_r -T "$L/lv2.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
+link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename --wrap=__librt_readdir_r --wrap=_ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsERSt10error_code -T "$L/lv2.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
   --start-group $LIBS --end-group "$L/crtend.o" "$L/lv2-crtn.o" $SPRX > "$O/link.log" 2>&1; }
 problems() { grep -oE "undefined reference to .*|cannot find .*|relocation truncated.*|multiple definition of [^;]*" "$O/link.log" | sort | uniq -c | sort -rn || true; }
 link || true

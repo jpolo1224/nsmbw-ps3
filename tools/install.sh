@@ -9,6 +9,9 @@ last=$(A shell "tail -c 3000000 $S/cache/ARMSX3.log" | grep -aE "Quit with|Booti
 if [ -n "$(A shell pidof com.armsx3)" ] && ! grep -q "Quit with" <<<"$last" && [ "$1" != force ]; then echo "NOT INSTALLED: a game looks open"; exit 1; fi
 A shell "mkdir -p $G/USRDIR/disc"
 [ "$1" = disc ] && { A push "$R/disc/E2/sys" "$R/disc/E2/files" "$G/USRDIR/disc/" 2>&1 | tail -1; }
+# what the port starts a new Wii storage with, and Dolphin's free sound table
+P=$R/ext/NSMBWiicompiled/runtime/assets
+[ "$(A shell "ls $G/USRDIR/dsp_coef.bin $G/USRDIR/wii_bootstrap/shared2/wc24/misc.bin 2>/dev/null | wc -l" | tr -d ' \r')" = 2 ] || { A shell "mkdir -p $G/USRDIR/wii_bootstrap"; A push "$P/wii/shared2" "$G/USRDIR/wii_bootstrap/" 2>&1 | tail -1; A push "$P/dsp/dsp_coef.bin" "$G/USRDIR/dsp_coef.bin" 2>&1 | tail -1; }
 A push "$R/out/pkg/PARAM.SFO" "$G/PARAM.SFO" 2>&1 | tail -1
 A push "$R/out/EBOOT.BIN" "$G/USRDIR/EBOOT.BIN" 2>&1 | tail -1
 a=$(A shell "md5sum $G/USRDIR/EBOOT.BIN" | cut -d' ' -f1); b=$(md5 -q "$R/out/EBOOT.BIN"); [ "$a" = "$b" ] && echo "installed $a" || echo "MISMATCH $a $b"
