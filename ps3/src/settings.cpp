@@ -78,14 +78,15 @@ int savedHeight() {
     return best;
 }
 }
-int settings_height() { const int h = savedHeight(); return h ? h : 720; }
-void settings_set_height(int h) { RuntimeConfigFile::SetResolutionMultiplier(h <= 528 ? 1.0f : float(h) / 528); }  // the file takes none below 1
+static int& height() { static int v = savedHeight() ? savedHeight() : 720; return v; }
+int settings_height() { return height(); }
+void settings_set_height(int h) { height() = h; RuntimeConfigFile::SetResolutionMultiplier(h <= 528 ? 1.0f : float(h) / 528); }  // the file takes none below 1
 bool settings_four_three() { return RuntimeConfigFile::ParseAspect(RuntimeConfigFile::AspectText()).fourThree; }
 void settings_set_four_three(bool on) { RuntimeConfigFile::SetAspectRatio(on ? "4:3" : "16:9"); }
 static bool& soft() { static bool v = !RuntimeConfigFile::DisableCopyFilter(true); return v; }  // not before main() has said where the file is
 bool settings_soft() { return soft(); }
 void settings_set_soft(bool on) { soft() = on; RuntimeConfigFile::SetDisableCopyFilter(!on); }
-extern "C" int ps3_picture_height(void) { static const int h = savedHeight(); return h; }
+extern "C" int ps3_picture_height(void) { return height(); }  // asked for at the start of every picture
 extern "C" int ps3_four_three(void) { return RuntimeConfigFile::RunningAspect().fourThree; }
 extern "C" int ps3_soft_picture(void) { return soft(); }
 

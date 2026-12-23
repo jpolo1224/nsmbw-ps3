@@ -694,6 +694,67 @@ const char *volatile g_rsx_init_step = "not started";
 /* What the player has chosen (ps3/src/settings.cpp): the picture's height, 0 for
  * the screen's own; the game's 4:3 mode; the Wii's soft picture. */
 extern int ps3_picture_height(void), ps3_four_three(void), ps3_soft_picture(void);
+static int s_drawn_lines;       /* what the player has chosen, as drawn now */
+
+/* The size the game is drawn in, and what its surfaces need. */
+static void set_drawn_size(int lines, int tile)
+{
+    u32 rows;
+
+    s_drawn_lines = lines;
+    g_rsx.height  = (u32)lines;
+    g_rsx.width   = lines == 1080 ? 1920u : lines == 720 ? 1280u : g_rsx.out_height == 480u ? g_rsx.out_width : 848u;
+    g_rsx.efb_width   = align_up_u32(g_rsx.width, 8u);
+    g_rsx.pitch       = tile ? gcmGetTiledPitchSize(g_rsx.efb_width * 4) : align_up_u32(g_rsx.efb_width * 4, 64u);
+    g_rsx.depth_pitch = g_rsx.pitch;
+    g_rsx.efb_height  = align_up_u32((g_rsx.height * 528u + 455u) / 456u, 8u);
+    rows = tile ? align_up_u32(g_rsx.efb_height, GCM_TILE_LOCAL_ALIGN_HEIGHT) : g_rsx.efb_height;
+    g_rsx.efb_bytes   = tile ? align_up_u32(g_rsx.pitch * rows, GCM_TILE_ALIGN_SIZE) : g_rsx.pitch * rows;
+    rows = tile ? align_up_u32(g_rsx.efb_height, GCM_ZCULL_ALIGN_HEIGHT) : g_rsx.efb_height;
+    g_rsx.depth_bytes = tile ? align_up_u32(g_rsx.depth_pitch * rows, GCM_TILE_ALIGN_SIZE) : g_rsx.depth_pitch * rows;
+}
+
+/* Another size, between two pictures: the surfaces stay where they are, with
+ * room for the largest, and their tile and zcull regions are bound anew. */
+static void rsx_change_size(int lines)
+{
+    const int zcull = g_rsx.zcull;
+    u32 i;
+    s32 rc = 0;
+
+    if (!rsx_tile_wait_idle(s_ctx)) {
+        LOG_ERROR(LOG_VIDEO, "rsx: not idle, the picture keeps its size");
+        s_drawn_lines = lines;
+        return;
+    }
+    if (zcull)
+        gcmUnbindZcull((u8)ZCULL_REGION);
+    if (g_rsx.tiled) {
+        gcmUnbindTile((u8)TILE_REGION_DEPTH);
+        gcmUnbindTile((u8)TILE_REGION_EFB);
+    }
+    set_drawn_size(lines, g_rsx.tiled);
+    memset(g_rsx.efb, 0, g_rsx.efb_bytes);
+    for (i = 0; i < g_rsx.depth_bytes / 4u; i++)
+        g_rsx.depth[i] = 0xFFFFFF00u;           /* as far as can be */
+    if (zcull) {
+        g_rsx.zcull_width  = align_up_u32(g_rsx.efb_width, GCM_ZCULL_ALIGN_WIDTH);
+        g_rsx.zcull_height = align_up_u32(rsx_efb_height(), GCM_ZCULL_ALIGN_HEIGHT);
+        g_rsx.zcull = gcmBindZcull((u8)ZCULL_REGION, g_rsx.depth_offset, g_rsx.zcull_width, g_rsx.zcull_height, 0,
+                                   GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1, GCM_ZCULL_LESS, GCM_ZCULL_LONES,
+                                   GCM_SCULL_SFUNC_ALWAYS, 0, 0) == 0;
+    }
+    if (g_rsx.tiled) {
+        rc = gcmSetTileInfo((u8)TILE_REGION_DEPTH, GCM_LOCATION_RSX, g_rsx.depth_offset, g_rsx.depth_bytes,
+                            g_rsx.depth_pitch, GCM_COMPMODE_DISABLED, (u16)TILE_TAG_BASE_DEPTH, (u8)TILE_BANK_DEPTH);
+        if (!rc) rc = gcmBindTile((u8)TILE_REGION_DEPTH);
+        if (!rc) rc = gcmSetTileInfo((u8)TILE_REGION_EFB, GCM_LOCATION_RSX, g_rsx.efb_offset, g_rsx.efb_bytes,
+                                     g_rsx.pitch, GCM_COMPMODE_DISABLED, 0, (u8)TILE_BANK_COLOR);
+        if (!rc) rc = gcmBindTile((u8)TILE_REGION_EFB);
+    }
+    LOG_INFO(LOG_CORE, "rsx: drawn in %ux%u from now on (%x)", (unsigned)g_rsx.width, (unsigned)g_rsx.height, (unsigned)rc);
+}
+
 static int s_out_wide = 1;      /* the screen is 16:9 */
 
 int rsx_video_init(void)
@@ -727,7 +788,7 @@ int rsx_video_init(void)
      * a later change to the mask cannot leave the allocation and the tile
      * registers disagreeing. */
     int               want_tile = (g_gx_state_mask & GX_STATE_RSX_TILE) != 0;
-    u32               cb_h, cb_size, depth_h, depth_size, efb_w;
+    u32               cb_h, cb_size, efb_room, depth_room;
 
     if (g_rsx.inited)
         return 0;
@@ -834,8 +895,7 @@ ring_hook_done:;
      * asked rather than assumed: a display that will not take 480p keeps the
      * current mode. A file can force a different choice for comparison. */
     {
-        const int chosen = ps3_picture_height();
-        u32 want = chosen == 1080 ? VIDEO_RESOLUTION_1080 : chosen == 480 ? VIDEO_RESOLUTION_480 : VIDEO_RESOLUTION_720;
+        u32 want = videoGetResolutionAvailability(0, VIDEO_RESOLUTION_1080, VIDEO_ASPECT_AUTO, 0) ? VIDEO_RESOLUTION_1080 : VIDEO_RESOLUTION_720;
         FILE *rf = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/dolphin-res.txt", "r");
         if (rf) {
             unsigned v = 0;
@@ -887,15 +947,6 @@ ring_hook_done:;
     /* The picture is drawn in the size the player has chosen and fitted to the
      * screen when it is done (rsx_efb_to_display): a screen that has no 1080p
      * still shows the finer picture, scaled down. */
-    g_rsx.width  = res.width;
-    g_rsx.height = res.height;
-    switch (ps3_picture_height()) {
-    case 1080: g_rsx.width = 1920; g_rsx.height = 1080; break;
-    case 720:  g_rsx.width = 1280; g_rsx.height = 720;  break;
-    case 480:  if (res.height != 480) { g_rsx.width = 848; g_rsx.height = 480; } break;
-    default:   break;
-    }
-    efb_w          = align_up_u32(g_rsx.width, 8u);   /* this game presents all 640 columns */
     cfg.pitch      = want_tile ? gcmGetTiledPitchSize(align_up_u32(res.width, 8u) * 4)
                                : align_up_u32(res.width * 4, 64u);
 
@@ -910,9 +961,6 @@ ring_hook_done:;
     g_rsx.out_width  = res.width;
     g_rsx.out_height = res.height;
     g_rsx.out_pitch  = cfg.pitch;
-    g_rsx.pitch  = want_tile ? gcmGetTiledPitchSize(efb_w * 4)
-                             : align_up_u32(efb_w * 4, 64u);
-    g_rsx.efb_width = efb_w;
 
     /* On NV4x colour pitch and depth pitch are separate registers, so the
      * depth buffer gets its own legal pitch rather than borrowing colour's.
@@ -920,8 +968,11 @@ ring_hook_done:;
      * come out equal -- but they are computed separately because nothing
      * guarantees that, and a depth pitch that is not on the legal list is a
      * silently untiled depth buffer. */
-    g_rsx.depth_pitch = want_tile ? gcmGetTiledPitchSize(efb_w * 4)
-                                  : align_up_u32(efb_w * 4, 64u);
+    /* Room for the largest picture, so that its size can change during a game. */
+    set_drawn_size(1080, want_tile);
+    efb_room   = g_rsx.efb_bytes;
+    depth_room = g_rsx.depth_bytes;
+    set_drawn_size(ps3_picture_height(), want_tile);
 
     /* Buffer height rounds to 32 lines in local memory -- that is the height
      * of one 8 KiB frame-buffer tile -- and the whole region then rounds up to
@@ -948,22 +999,7 @@ ring_hook_done:;
      * strip (e.g. sc={0 456 607 527} for post-processing and bloom LUTs).
      * Size the dedicated EFB and depth buffer to cover all 528 EFB rows at the
      * display's vertical scale (height * 528 / 456). */
-    g_rsx.efb_height = align_up_u32((g_rsx.height * 528u + 455u) / 456u, 8u);
-    if (g_rsx.efb_height < g_rsx.height)
-        g_rsx.efb_height = g_rsx.height;
-    {
-        u32 efb_cb_h = want_tile ? align_up_u32(g_rsx.efb_height, GCM_TILE_LOCAL_ALIGN_HEIGHT)
-                                 : g_rsx.efb_height;
-        g_rsx.efb_bytes = want_tile ? align_up_u32(g_rsx.pitch * efb_cb_h, GCM_TILE_ALIGN_SIZE)
-                                    : g_rsx.pitch * g_rsx.efb_height;
-    }
-    depth_h    = want_tile ? align_up_u32(g_rsx.efb_height, GCM_ZCULL_ALIGN_HEIGHT)
-                           : g_rsx.efb_height;
-    depth_size = want_tile ? align_up_u32(g_rsx.depth_pitch * depth_h,
-                                          GCM_TILE_ALIGN_SIZE)
-                           : g_rsx.depth_pitch * g_rsx.efb_height;
     g_rsx.buffer_bytes = cb_size;
-    g_rsx.depth_bytes  = depth_size;
 
     /* Allocate everything before binding anything, and do not register a
      * display buffer yet: the documented idle requirement for touching tile
@@ -1000,7 +1036,7 @@ ring_hook_done:;
      * failed allocation is not fatal, it just leaves the old behaviour. */
     if (rsx_efb_surface_wanted()) {
         g_rsx.efb = (u32 *)rsxMemalign(
-            want_tile ? GCM_TILE_ALIGN_OFFSET : 64, g_rsx.efb_bytes);
+            want_tile ? GCM_TILE_ALIGN_OFFSET : 64, efb_room);
         if (!g_rsx.efb ||
             rsxAddressToOffset(g_rsx.efb, &g_rsx.efb_offset) != 0) {
             LOG_ERROR(LOG_VIDEO, "rsx: EFB surface allocation failed; "
@@ -1016,7 +1052,7 @@ ring_hook_done:;
     }
 
     g_rsx.depth = (u32 *)rsxMemalign(
-        want_tile ? GCM_TILE_ALIGN_OFFSET : 64, depth_size);
+        want_tile ? GCM_TILE_ALIGN_OFFSET : 64, depth_room);
     if (!g_rsx.depth ||
         rsxAddressToOffset(g_rsx.depth, &g_rsx.depth_offset) != 0) {
         LOG_ERROR(LOG_VIDEO, "rsx: depth buffer allocation failed");
@@ -1110,7 +1146,7 @@ ring_hook_done:;
             if (zf) { zcomp = 1; fclose(zf); }
         }
         rc = gcmSetTileInfo((u8)TILE_REGION_DEPTH, GCM_LOCATION_RSX,
-                            g_rsx.depth_offset, depth_size, g_rsx.depth_pitch,
+                            g_rsx.depth_offset, g_rsx.depth_bytes, g_rsx.depth_pitch,
                             zcomp ? GCM_COMPMODE_Z32_SEPSTENCIL_REGULAR
                                   : GCM_COMPMODE_DISABLED,
                             (u16)TILE_TAG_BASE_DEPTH, (u8)TILE_BANK_DEPTH);
@@ -1493,7 +1529,7 @@ void rsx_efb_to_display(void)
             const u32 lines = g_rsx.height >= 1080u ? 540u : g_rsx.height >= 720u ? 480u : 360u;
             if (!tried) {
                 tried = 1;
-                mem = (u32 *)rsxMemalign(64, g_rsx.pitch * lines);
+                mem = (u32 *)rsxMemalign(64, 8192u * 540u);     /* for any size */
                 if (mem && rsxAddressToOffset(mem, &offset) != 0) { rsxFree(mem); mem = NULL; }
             }
             if (mem) {
@@ -1520,6 +1556,8 @@ void rsx_frame_begin(void)
 
     if (!g_rsx.inited)
         return;
+    if (g_rsx.efb && ps3_picture_height() != s_drawn_lines)
+        rsx_change_size(ps3_picture_height());
 
     memset(&s, 0, sizeof s);
     /* GCM_SURFACE_TYPE_LINEAR (1), *not* GCM_TEXTURE_LINEAR (2). The texture
