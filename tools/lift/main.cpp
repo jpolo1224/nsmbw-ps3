@@ -9,10 +9,20 @@ int main(int c, char** v) {
     if (c > 3) { FILE* f = fopen(v[3], "rb"); if (!f) return 1; uint8_t b[4]; while (fread(b, 1, 4, f) == 4) { uint32_t a = game::be32(b); if (a && !l.hle.count(a)) { l.hle[a] = int(hle.size()); hle.push_back(a); } } fclose(f); }
     // reached only from outside: the beginning, and what our code calls
     l.entries.insert(game::ENTRY);
-    std::set<uint32_t> ours{game::ENTRY};
-    if (c > 4) { FILE* f = fopen(v[4], "r"); if (!f) return 1; unsigned a; while (fscanf(f, "%x", &a) == 1) if (!(a & 3)) { l.entries.insert(a); ours.insert(a); } fclose(f); }
+    // of what our code names, only what begins a function: the port also names addresses of another game, and asks
+    // whether there is a function there before it calls them
+    auto word = [&](uint32_t a) { return game::be32(&l.mem[a - game::MEM1]); };
+    auto code = [&](uint32_t a) { for (int k = 0; k < l.im.codes; k++) if (a >= l.im.code[k].from && a < l.im.code[k].to) return true; return false; };
+    auto begins = [&](uint32_t a) {
+        if (!code(a - 4)) return true;
+        uint32_t w = word(a - 4), t = a - 4; while (!w && code(t - 4)) w = word(t -= 4);
+        return w == 0x4E800020 || w == 0x4C000064 || w == 0x4E800420 || (w >> 26 == 18 && !(w & 1));
+    };
+    std::set<uint32_t> ours{game::ENTRY}, inside;
+    if (c > 4) { FILE* f = fopen(v[4], "r"); if (!f) return 1; unsigned a; while (fscanf(f, "%x", &a) == 1) if (!(a & 3) && code(a)) { if (begins(a)) { l.entries.insert(a); ours.insert(a); } else inside.insert(a); } fclose(f); }
     l.run();
-    { size_t n = 0; for (uint32_t a : ours) n += l.at(a) >= 0; printf("%zu places our code names\n", n); }
+    printf("%zu places our code names\n", ours.size());
+    { FILE* f = fopen((std::string(v[2]) + "/inside.txt").c_str(), "w"); for (uint32_t a : inside) if (!l.entries.count(a)) fprintf(f, "%08X\n", a); fclose(f); }
     printf("%zu instructions, %.2f MB -> %zu, %.2f MB (x%.3f); %zu entries, %zu traps, %zu special registers\n", l.ins.size(), l.ins.size() * 4 / 1e6, l.out.size(), l.out.size() * 4 / 1e6, double(l.out.size()) / l.ins.size(), l.entries.size(), l.traps.size(), l.spr.size());
     for (auto& e : l.count) printf("%8d %s\n", e.second, e.first.c_str());
     for (auto& e : l.odd) { printf("%s:", e.first.c_str()); for (size_t i = 0; i < e.second.size() && i < 8; i++) printf(" %08X", e.second[i]); puts(""); }
