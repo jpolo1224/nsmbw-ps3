@@ -126,7 +126,7 @@ void Lift::run() {
     }
 
     // ---- one instruction: what is known before it -> the PS3's instructions and what is known after it
-    vector<Op> buf; int cur = 0; bool emit = false;
+    vector<Op> buf; int cur = 0; bool emit = false, grew = false;
     auto E = [&](u32 w) { if (emit) buf.push_back({w, 0, 0}); };
     auto note = [&](const char* s) { if (emit) { count[s]++; } };
     auto bad = [&](const char* s) { if (emit) { count[s]++; auto& v = odd[s]; if (v.size() < 40) v.push_back(ins[cur].at); } };
@@ -154,6 +154,9 @@ void Lift::run() {
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
         // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
         auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
+        // a variable at a fixed address, and whether it holds a hardware register's
+        auto fixed = [&](unsigned a, int d) -> u32 { return a == 13 ? game::SDA + d : a == 2 ? game::SDA2 + d : a && s.known >> a & 1 ? s.val[a] + d : 0; };
+        auto holds = [&](u32 e) { return e && (keeps.count(e) || (e >= game::MEM1 && e + 4 <= game::IMAGE_END && !(e & 3) && word(e) >> 25 == 0xCC000000u >> 25)); };
         // a calculation with a hardware address in it
         int sum_to = -1;
         if (i.op == 14 && i.a && close(i.a)) sum_to = i.d; else if (i.op == 15 && i.a && (close(i.a) || (!(s.known >> i.a & 1) && (w & 0xFFFF) >= 0xCC00 && (w & 0xFFFF) < 0xCE00))) sum_to = i.d;
@@ -216,11 +219,12 @@ void Lift::run() {
             if (hw(i.a, i.imm)) { hwtrap(i.a); if (i.op & 1) { set(i.a, true, true); sum_to = i.a; } if (i.op < 48) set(i.d, true, true); break; }
             bool up = i.op & 1, fl = i.op >= 48; int d = i.imm; bool skip = !fl && (i.d == 2 || i.d == 13); if (skip) { note("base register kept"); break; }
             int b = base(i.a, d); E(Df(i.op, i.d, b, d)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } }
-            if (!fl) set(i.d, true, i.op < 42); else if (i.op < 50) single(i.d); break; }
+            if (!fl) { bool h = i.op == 32 && holds(fixed(i.a, i.imm)); set(i.d, true, i.op < 42); if (h) s.near |= 1u << i.d; } else if (i.op < 50) single(i.d); break; }
         case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: {
             int d = i.imm; bool up = i.op & 1;
             if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : i.op == 54 ? 8 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); E(Df(32, 2, 13, ctx::FIFO)); E(Df(i.op, i.d, 2, 0)); E(Df(14, 2, 2, n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
             if (hw(i.a, d)) { hwtrap(i.a); if (up) { set(i.a, true, true); sum_to = i.a; } break; }
+            if (i.op == 36 && close(i.d)) if (u32 e = fixed(i.a, d)) grew |= keeps.insert(e).second;
             if (i.op < 48 && i.d == 2) { if (i.a == 2 || up) bad("r2 stored"); int b = base(i.a, d); uses2(2); E(Df(i.op, 2, b, d)); break; }
             int b = base(i.a, d); E(Df(i.op, i.d, b, d)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } } break; }
         case 46: { int d = i.imm, b = base(i.a, d); E(Df(46, i.d, b, d)); for (int r = i.d; r < 32; r++) set(r, true, true); break; }
@@ -347,6 +351,7 @@ void Lift::run() {
         State m = st0[k]; m.near |= s.near; m.clean &= s.clean; m.strict &= s.strict; u32 kn = m.known & s.known; for (int r = 0; r < 32; r++) if (kn >> r & 1 && m.val[r] != s.val[r]) kn &= ~(1u << r); m.known = kn;
         if (!same(m, st0[k])) { st0[k] = m; work.push_back(k); }
     };
+    for (;;) {  // again when a variable turned out to hold the address of a hardware register
     while (!work.empty()) {
         int k = work.back(); work.pop_back(); State s = st0[k];
         for (;;) {
@@ -357,6 +362,10 @@ void Lift::run() {
             if (stop || k + 1 >= N || ins[k + 1].at != ins[k].at + 4) break;
             k++; if (ins[k].leader) { merge(k, s); break; }
         }
+    }
+        if (!grew) break;
+        grew = false; seen.assign(N, 0);
+        for (int k = 0; k < N; k++) if (entry[k]) { st0[k] = none; seen[k] = 1; work.push_back(k); }
     }
     // ---- the code
     emit = true; State s = none;

@@ -41,6 +41,7 @@ int main(int c, char** v) {
     for (auto& e : l.odd) { printf("%s:", e.first.c_str()); for (size_t i = 0; i < e.second.size() && i < 8; i++) printf(" %08X", e.second[i]); puts(""); }
     std::string o = std::string(v[2]) + "/code.bin"; FILE* f = fopen(o.c_str(), "wb"); for (uint32_t w : l.out) { uint8_t b[4]; game::put32(b, w); fwrite(b, 1, 4, f); } fclose(f);
     // tables.bin: counts, then the replaced functions, the trapped instructions, and where every place that can be jumped to went
+    printf("hardware addresses kept in variables:"); for (uint32_t e : l.keeps) printf(" %08X", e); puts("");
     std::vector<uint32_t> t{uint32_t(hle.size()), uint32_t(l.traps.size()), 0};
     for (uint32_t a : hle) t.push_back(a);
     for (auto& x : l.traps) { t.push_back(x.at); t.push_back(x.w); }

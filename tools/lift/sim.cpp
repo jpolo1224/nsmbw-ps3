@@ -182,7 +182,7 @@ struct Run {
         u32 lastlr = 0; (void)lastlr;
         try {
             for (; steps < limit; steps++) {
-                where = pc; k = L.at(pc); const Lift::Ins& n = L.ins[k]; if (L.odd.count("branch out of the code") && false) break;
+                where = pc; k = L.at(pc); const Lift::Ins& n = L.ins[k]; if (L.hardware.count(pc) || pc == game::REAL_MODE) throw Out();  /* stood in for: ps3/src/runtime.cpp */ if (L.odd.count("branch out of the code") && false) break;
                 size_t was = gw.size(); u32 np = guest(pc); (void)was;
                 u32 end = HB + n.host + 4 * (n.n + (n.wide ? 2 : 0)); int guard = 0;
                 while (pch >= HB + n.host && pch < end) {
