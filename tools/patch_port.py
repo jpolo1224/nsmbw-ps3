@@ -43,3 +43,7 @@ patch("runtime/src/hle/os/os_scheduler.cpp", os.path.join(port, "runtime/src/hle
 # The files that come with the port lie next to the program
 patch("runtime/include/runtime_config.h", "runtime_config.h",
     ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"))
+# The game's 60 a second follow the television's, so that every refresh has a picture
+patch("runtime/src/hle/vi.cpp", os.path.join(port, "runtime/src/hle/vi.cpp"),
+    ("bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n", "extern \"C\" double rsx_display_hz(void);\nbool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n"),
+    ("            const auto gapIntervals = (now", "            if (const double hz = rsx_display_hz(); hz > 0.0 && g_vi.tvFormat != 1) g_vi.retraceInterval = std::chrono::nanoseconds{int64_t(1.0e9 / hz)};\n            const auto gapIntervals = (now"))

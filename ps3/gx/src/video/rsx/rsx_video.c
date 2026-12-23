@@ -102,6 +102,9 @@ int rsx_xmb_menu_open(void);
 #define RSX_LABEL_PREPARED   65
 #define RSX_LABEL_BUFSTATUS  66     /* 66 .. 66 + RSX_BUFFERS - 1 (mirror only) */
 
+static u64 ring_clock(void) { u64 t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
+/* The screen's refresh rate, measured over the first half minute; 0 until then. */
+double rsx_display_hz(void);
 /* Written by the interrupt handlers, read by the frame loop.  Ordinary main
  * memory: no syscall, no GPU access, no lock. */
 static volatile u32 s_buf_on_display;              /* index being scanned out  */
@@ -110,6 +113,16 @@ static volatile u32 s_flip_in_flight;
 static volatile u32 s_buf_busy[RSX_BUFFERS];       /* 1 = queued or on screen  */
 static volatile u64 s_flip_irqs;
 static volatile u64 s_vblank_irqs;
+/* Finished pictures wait here and are shown in the order they were made, one
+ * per refresh. The label carries how many are finished. (Showing only the
+ * newest lost a picture whenever two finished between the same two refreshes,
+ * and the refresh after that had none: 45 a second out of 60.) */
+static volatile u32 s_queue[8];                    /* buffer << 8 | flip id    */
+static u32 s_queued;                               /* put in by the frame loop */
+static volatile u32 s_shown;                       /* taken out at the refresh */
+static u32 s_behind;                               /* refreshes with 2 waiting */
+static volatile u64 s_vblank_first, s_vblank_last; /* to measure the refresh   */
+static u64 s_vblank_from;
 static volatile u32 *s_label_prepared;             /* cached once at init      */
 static u64 s_present_waits;                        /* frames that had to wait  */
 static u64 s_present_drops;                        /* flip queue full / no buf */
@@ -134,24 +147,36 @@ static void lag_observe(void);
 
 static void rsx_vblank_handler(const u32 head)
 {
-    u32 data, buf, qid;
+    u32 data, buf, qid, done, ahead, next;
     (void)head;
+    s_vblank_last = ring_clock();
     s_vblank_irqs++;
+    if (!s_vblank_first) { s_vblank_first = s_vblank_last; s_vblank_from = s_vblank_irqs; }
     lag_observe();
 
     if (!s_label_prepared)   return;
     if (s_flip_in_flight)    return;    /* "when this function is called twice
                                          * successively, the second call may be
                                          * ignored" -- SetFlipImmediate ref */
-    data = *s_label_prepared;
+    done  = *s_label_prepared;
+    ahead = done - s_shown;
+    if (ahead == 0 || ahead > 0x80000000u) return;   /* nothing newer is ready */
+    /* One waiting evens out early and late pictures. Two for seconds on end is
+     * only delay, so then one is passed over. */
+    s_behind = ahead >= 2u ? s_behind + 1u : 0u;
+    next = s_shown + 1u;
+    if (ahead > 4u) next = done;
+    else if (s_behind > 180u) { next++; s_behind = 0; }
+    data = s_queue[next & 7u];
     buf  = (data >> 8) & 0xffu;
     qid  =  data       & 0x07u;
+    if (buf >= (u32)RSX_BUFFERS || buf == s_buf_on_display) { s_shown = next; return; }
 
-    if (buf >= (u32)RSX_BUFFERS)   return;   /* label not published yet */
-    if (buf == s_buf_on_display)   return;   /* nothing newer is ready  */
-
-    if (gcmSetFlipImmediate((u8)qid) != 0)
-        return;                              /* stale id: try again next V */
+    if (gcmSetFlipImmediate((u8)qid) != 0) {
+        if (ahead > 1u) s_shown = next;      /* a stale id must not hold up the rest */
+        return;
+    }
+    s_shown = next;
     s_buf_flipped    = buf;
     s_flip_in_flight = 1u;
 }
@@ -355,7 +380,6 @@ static s32 __attribute__((noinline)) call_prev_ring_callback(gcmContextData *c, 
     return (s32)r3;
 }
 
-static u64 ring_clock(void) { u64 t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
 unsigned long long g_ring_wait_ticks, g_flip_wait_ticks;       /* waiting for the RSX to read on; for a free buffer */
 static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
 {
@@ -1088,7 +1112,8 @@ ring_hook_done:;
          * drawn.  flip_immediate/main.cpp:423 seeds it the same way. */
         s_label_prepared = (volatile u32 *)gcmGetLabelAddress(RSX_LABEL_PREPARED);
         if (s_label_prepared)
-            *s_label_prepared = (s_buf_on_display << 8);
+            *s_label_prepared = 0;
+        s_queued = 0; s_shown = 0; s_behind = 0;
         /* The per-buffer status labels are seeded too.  We do not make the RSX
          * wait on them -- the PPU-side gate in rsx_acquire_buffer is what keeps
          * us off the scanned-out surface, and a GPU-side wait label would turn
@@ -1538,11 +1563,13 @@ void rsx_frame_end(void)
      * execution set by the corresponding cellGcmSetPrepareFlip() has been
      * completed".  PSL1GHT's wrapper pre-swaps bytes 0 and 2 to cancel the
      * hardware's own swap, so the word read back is the word written. */
-    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_PREPARED,
-                            ((u32)g_rsx.current << 8) | (u32)qid);
+    s_buf_busy[g_rsx.current] = 1u;     /* queued: not ours to draw into again */
+    s_queued++;
+    s_queue[s_queued & 7u] = ((u32)g_rsx.current << 8) | (u32)qid;
+    __asm__ volatile("lwsync" ::: "memory");
+    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_PREPARED, s_queued);
     rsx_flush_fenced(s_ctx);
 
-    s_buf_busy[g_rsx.current] = 1u;     /* queued: not ours to draw into again */
     g_rsx.frames++;
 
     /* Choose the next buffer from state the flip interrupt maintains.  Returns
@@ -1865,6 +1892,18 @@ static u64 timebase(void)
     u64 tb;
     __asm__ volatile("mftb %0" : "=r"(tb));
     return tb;
+}
+
+double rsx_display_hz(void)
+{
+    static double hz;
+    if (hz == 0.0 && s_vblank_irqs > 1800u + s_vblank_from && s_vblank_from) {
+        u64 at, n, t;
+        do { at = s_vblank_irqs; n = at - s_vblank_from; t = s_vblank_last - s_vblank_first; } while (at != s_vblank_irqs);
+        const double v = t ? (double)n * 79800000.0 / (double)t : 0.0;
+        hz = v > 59.0 && v < 61.0 ? v : -1.0;
+    }
+    return hz > 0.0 ? hz : 0.0;
 }
 
 static void lag_observe(void)
