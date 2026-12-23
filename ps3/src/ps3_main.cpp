@@ -110,6 +110,10 @@ extern "C" void ps3_before_main(CpuContext* c) {
     c->gpr[3] = Memory::Read8(c->gpr[13] - NSMBW_SDA13(0x4F68u));
 }
 PPC_NATIVE_OVERRIDE_VOID(80004040, ps3_before_main, (CpuContext* ctx), (ctx));
+// Turning a remote off, which the game does with one that arrives in the middle of a course. As in the PC port the
+// controller stays, and its player can join from the map; the game's own code would talk to a Bluetooth chip.
+extern "C" void WPADDisconnect_PS3(int32_t) {}
+PPC_NATIVE_OVERRIDE_VOID(801E0F80, WPADDisconnect_PS3, (int32_t chan), (chan));
 
 // The logs stop growing at 16 MB each: a loop that complains must not fill the player's disk.
 static _READ_WRITE_RETURN_TYPE (*s_write[2])(struct _reent*, void*, const char*, int);
