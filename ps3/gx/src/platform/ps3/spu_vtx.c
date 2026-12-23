@@ -327,6 +327,15 @@ unsigned long long g_spu_join_spun;    /* joins that spun at least once */
 unsigned long long g_spu_join_spins;   /* total spin iterations         */
 unsigned long long g_spu_join_ticks;   /* time spent waiting            */
 
+u32 spu_vtx_head(void) { return s_on ? *ring_word(SPU_OFF_HEAD) : 0u; }
+/* every job below `head` is done (or never will be) */
+int spu_vtx_past(u32 head)
+{
+    if (!s_on || (s32)(s_done_cache - head) >= 0) return 1;
+    s_done_cache = spu_done_min();
+    return (s32)(s_done_cache - head) >= 0;
+}
+
 void spu_vtx_join(void)
 {
     u32 spins = 0;
@@ -498,7 +507,11 @@ int spu_vtx_submit(const SpuVtxJob *job)
     *ring_word(SPU_OFF_HEAD) = h + 1;
     /* Every eighth job, not every one: a wake is a system call. Whoever needs
      * the results waits in spu_vtx_join, which wakes them all. */
-    if ((h & 7u) == 7u) spu_wake();
+    if ((h & 7u) == 7u) {
+        extern void rsx_ring_release(void);
+        spu_wake();
+        rsx_ring_release();
+    }
     g_spu_jobs++;
     return 0;
 }

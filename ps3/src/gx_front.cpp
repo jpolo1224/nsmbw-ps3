@@ -36,6 +36,7 @@ int mkw_renderer_stats(char*, unsigned);
 uint64_t mkw_renderer_frames(void);
 void dirty_mark(uint32_t, uint32_t);
 void spu_vtx_join(void);
+void rsx_ring_release(void);
 extern unsigned long long g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks;
 extern uint64_t g_ring_wraps;
 extern uint64_t g_sg_count, g_sg_ticks[4];
@@ -172,13 +173,15 @@ void pictureDone() {
     }
     at = t; idle = s_idle; spu = g_spu_join_ticks; build = b; builds = g_sg_count; drawn = s_draws;
 }
+uint64_t s_gameJoin;
+void joinForGame() { const unsigned long long t = g_spu_join_ticks; spu_vtx_join(); s_gameJoin += g_spu_join_ticks - t; }
 void loadBp(uint32_t w) {
     s_sink->load_bp(s_sink->ctx, w);
     if (w >> 24 == 0x52 && (w & 0x4000)) pictureDone();
     switch (w >> 24) {
-        case 0x45: if (w & 2) { spu_vtx_join(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
+        case 0x45: if (w & 2) { joinForGame(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
         case 0x47: case 0x48:
-            if (w >> 24 == 0x48) spu_vtx_join();
+            if (w >> 24 == 0x48) joinForGame();
             __atomic_store_n(reinterpret_cast<uint16_t*>(s_reg + PE_TOKEN), uint16_t(w), __ATOMIC_RELEASE);
             if (w >> 24 == 0x48) s_token.fetch_add(1, std::memory_order_release);
             break;
@@ -270,9 +273,9 @@ void housekeeping() {
     ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
         ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);
     {   // where an average picture's time goes
-        static uint64_t was[6], n0; const uint64_t now[6] = {t, s_idle, g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks, g_ring_wraps}, n = frames - n0;
-        if (n0 && n) ps3_log("[gx] an average picture: %.1f ms, %.1f waiting for the game, %.1f for the SPUs, %.1f for the RSX to read on, %.1f for a free buffer, %.0f runs of commands\n",
-            double(now[0] - was[0]) / 79800.0 / double(n), double(now[1] - was[1]) / 79800.0 / double(n), double(now[2] - was[2]) / 79800.0 / double(n),
+        static uint64_t was[7], n0; const uint64_t now[7] = {t, s_idle, g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks, g_ring_wraps, s_gameJoin}, n = frames - n0;
+        if (n0 && n) ps3_log("[gx] an average picture: %.1f ms, %.1f waiting for the game, %.1f for the SPUs (%.1f before the game goes on), %.1f for the RSX to read on, %.1f for a free buffer, %.0f runs of commands\n",
+            double(now[0] - was[0]) / 79800.0 / double(n), double(now[1] - was[1]) / 79800.0 / double(n), double(now[2] - was[2]) / 79800.0 / double(n), double(now[6] - was[6]) / 79800.0 / double(n),
             double(now[3] - was[3]) / 79800.0 / double(n), double(now[4] - was[4]) / 79800.0 / double(n), double(now[5] - was[5]) / double(n));
         std::memcpy(was, now, sizeof was); n0 = frames;
     }
@@ -304,7 +307,7 @@ void* thread(void*) {
             }
             at += used; s_read.store(at, std::memory_order_release);
         }
-        if (!used) { const uint64_t t = ticks(); s_work.wait(2000, [&] { return s_written.load(std::memory_order_acquire) == to; }); s_idle += ticks() - t; }
+        if (!used) { const uint64_t t = ticks(); rsx_ring_release(); s_work.wait(2000, [&] { return s_written.load(std::memory_order_acquire) == to; }); s_idle += ticks() - t; }
     }
 }
 }

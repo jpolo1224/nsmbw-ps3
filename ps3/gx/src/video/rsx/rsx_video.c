@@ -381,9 +381,107 @@ static s32 __attribute__((noinline)) call_prev_ring_callback(gcmContextData *c, 
 }
 
 unsigned long long g_ring_wait_ticks, g_flip_wait_ticks;       /* waiting for the RSX to read on; for a free buffer */
+
+/* Going on to the next segment without waiting for the SPUs.
+ *
+ * A full segment is only shown to the RSX (PUT) once the shapes in it are
+ * done; until then it waits in this list and the renderer goes on writing the
+ * next one. gcm's own callback is used for the first lap, which is also how
+ * the segments' places are learned: gcm's flip functions work out the next
+ * segment from the same places, so they must stay exactly as gcm has them. */
+#define RING_SEGS 80u
+#define RING_HELD 8u
+static struct { u32 begin, end, offset; } s_seg[RING_SEGS];
+static unsigned s_segs, s_seg_at;
+static int s_segs_known;
+static struct { u32 put, head; } s_held[RING_HELD];
+static unsigned s_held_n;
+
+extern u32 spu_vtx_head(void);
+extern int spu_vtx_past(u32 head);
+
+/* Shows the RSX every held segment whose shapes are done. Cheap; any time. */
+void rsx_ring_release(void)
+{
+    unsigned n = 0, i;
+    while (n < s_held_n && spu_vtx_past(s_held[n].head)) n++;
+    if (!n)
+        return;
+    __asm__ volatile("sync" ::: "memory");      /* commands and vertices first */
+    gcmGetControlRegister()->put = s_held[n - 1u].put;
+    for (i = n; i < s_held_n; i++) s_held[i - n] = s_held[i];
+    s_held_n -= n;
+}
+
+static void ring_release_all(void)
+{
+    extern void spu_vtx_join(void);
+    if (!s_held_n)
+        return;
+    spu_vtx_join();
+    __asm__ volatile("sync" ::: "memory");
+    gcmGetControlRegister()->put = s_held[s_held_n - 1u].put;
+    s_held_n = 0;
+}
+
+static s32 ring_next(gcmContextData *c)
+{
+    const u32 here = (u32)(uintptr_t)c->current;
+    gcmControlRegister *ctrl = gcmGetControlRegister();
+    unsigned i = s_seg_at, k, next;
+    u64 t;
+    for (k = 0; k < s_segs && !(here >= s_seg[i].begin && here <= s_seg[i].end); k++)
+        i = (i + 1u) % s_segs;
+    if (k == s_segs)
+        return 0;                               /* not a place we know */
+    next = (i + 1u) % s_segs;
+    if (s_held_n == RING_HELD)
+        ring_release_all();
+    s_held[s_held_n].put  = s_seg[i].offset + (here - s_seg[i].begin);
+    s_held[s_held_n].head = spu_vtx_head();
+    s_held_n++;
+    *c->current = 0x20000000u | s_seg[next].offset;     /* jump */
+    rsx_ring_release();
+    t = ring_clock();
+    for (;;) {
+        const u32 get = ctrl->get;
+        if (get < s_seg[next].offset || get > s_seg[next].offset + (s_seg[next].end - s_seg[next].begin))
+            break;
+        ring_release_all();                     /* it needs what we hold to get out */
+        usleep(30);
+    }
+    g_ring_wait_ticks += ring_clock() - t;
+    c->begin   = (u32 *)(uintptr_t)s_seg[next].begin;
+    c->current = (u32 *)(uintptr_t)s_seg[next].begin;
+    c->end     = (u32 *)(uintptr_t)s_seg[next].end;
+    s_seg_at = next;
+    return 1;
+}
+
+static void ring_learn(gcmContextData *c)
+{
+    const u32 b = (u32)(uintptr_t)c->begin;
+    u32 off;
+    if (s_segs_known)
+        return;
+    if (s_segs && s_seg[0].begin == b) {
+        s_segs_known = s_segs > RING_HELD + 2u;
+        s_seg_at = 0;
+        if (!s_segs_known) s_segs = 0;
+        return;
+    }
+    if (s_segs == RING_SEGS || rsxAddressToOffset(c->begin, &off) != 0) { s_segs = 0; return; }
+    s_seg[s_segs].begin = b;
+    s_seg[s_segs].end = (u32)(uintptr_t)c->end;
+    s_seg[s_segs++].offset = off;
+}
+
 static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
 {
     g_ring_wraps++;
+    if (s_segs_known && ring_next(c))
+        return 0;
+    ring_release_all();
 #ifdef __PS3__
     {   extern void spu_vtx_join(void);
         spu_vtx_join();
@@ -393,6 +491,7 @@ static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
         const u64 t = ring_clock();
         const s32 v = s_ring_cb_prev ? call_prev_ring_callback(c, count) : -1;
         g_ring_wait_ticks += ring_clock() - t;
+        if (v == 0) ring_learn(c);
         return v;
     }
 }
@@ -476,6 +575,7 @@ static void rsx_flush_fenced(gcmContextData *c)
         spu_vtx_join();
     }
 #endif
+    s_held_n = 0;                       /* the flush below shows all of it */
     rsxFlushBuffer(c);
 }
 
