@@ -948,105 +948,6 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     }
 }
 
-/* Paint one EFB rectangle with a solid colour. rsxClearSurface ignores the
- * scissor and would empty the whole embedded framebuffer, which is what turned
- * a race into HUD-over-black. The 2D blitter stretches a one-row tile of the
- * clear colour into the rectangle the copy named, and nothing else. */
-/* One 16-pixel row per clear colour, written once and never rewritten: a
- * blit queued earlier in the frame may still be waiting to read its tile, so
- * changing a tile's colour in place repaints that blit too. A slot is only
- * recycled once the frame fence shows the RSX is past its last use. */
-#define EFB_FILL_TILES 16
-typedef struct { u32 *tile; u32 off; u32 color; u32 need; int used; } EfbFillTile;
-static EfbFillTile s_fill_tiles[EFB_FILL_TILES];
-
-static EfbFillTile *efb_fill_tile_for(u32 argb)
-{
-    unsigned i, pick = EFB_FILL_TILES;
-    u32 done;
-    for (i = 0; i < EFB_FILL_TILES; i++)
-        if (s_fill_tiles[i].used && s_fill_tiles[i].color == argb) {
-            s_fill_tiles[i].need = s_tex_frame + 1u;
-            return &s_fill_tiles[i];
-        }
-    done = rsx_fence_done();
-    for (i = 0; i < EFB_FILL_TILES; i++) {
-        if (!s_fill_tiles[i].used) { pick = i; break; }
-        if (pick == EFB_FILL_TILES &&
-            (s32)(done - s_fill_tiles[i].need) >= 0)
-            pick = i;
-    }
-    if (pick == EFB_FILL_TILES)
-        return NULL;                    /* every colour still in flight */
-    {
-        EfbFillTile *t = &s_fill_tiles[pick];
-        if (!t->tile) {
-            t->tile = rsxMemalign(128, 128);
-            if (!t->tile)
-                return NULL;
-            if (rsxAddressToOffset(t->tile, &t->off) != 0) {
-                rsxFree(t->tile);
-                t->tile = NULL;
-                return NULL;
-            }
-        }
-        for (i = 0; i < 16u; i++)
-            t->tile[i] = argb;
-        t->color = argb;
-        t->need  = s_tex_frame + 1u;
-        t->used  = 1;
-        return t;
-    }
-}
-
-static void efb_fill_color(int x, int y, int w, int h, u32 argb)
-{
-    gcmContextData *c = rsx_context();
-    gcmTransferScale sc;
-    gcmTransferSurface ds;
-    EfbFillTile *ft;
-
-    if (!c || !g_rsx.inited || !g_rsx.efb || w <= 0 || h <= 0)
-        return;
-    if (w > 4096) w = 4096;
-    if (h > 4096) h = 4096;
-
-    ft = efb_fill_tile_for(argb);
-    if (!ft) {
-        LOG_WARN_ONCE(LOG_VIDEO, "efb fill: no free colour tile; clear skipped");
-        return;
-    }
-
-    memset(&sc, 0, sizeof sc);
-    memset(&ds, 0, sizeof ds);
-    ds.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
-    ds.pitch  = (u16)g_rsx.pitch;
-    ds.offset = rsx_render_target_offset();
-
-    sc.conversion = GCM_TRANSFER_CONVERSION_TRUNCATE;
-    sc.format     = GCM_TRANSFER_SCALE_FORMAT_A8R8G8B8;
-    sc.operation  = GCM_TRANSFER_OPERATION_SRCCOPY;
-    sc.clipX = (s16)x; sc.clipY = (s16)y;
-    sc.clipW = (u16)w; sc.clipH = (u16)h;
-    sc.outX  = (s16)x; sc.outY  = (s16)y;
-    sc.outW  = (u16)w; sc.outH  = (u16)h;
-    /* Sixteen identical pixels, one row. The ratio is source/dest, so the
-     * row stretches across the rectangle and the single line stretches down. */
-    sc.ratioX = rsxGetFixedSint32(16.0f / (float)w);
-    sc.ratioY = rsxGetFixedSint32(1.0f / (float)h);
-    sc.inW    = 16;
-    sc.inH    = 1;
-    sc.pitch  = 64;
-    sc.origin = GCM_TRANSFER_ORIGIN_CORNER;
-    sc.interp = GCM_TRANSFER_INTERPOLATOR_NEAREST;
-    sc.offset = ft->off;
-    sc.inX    = rsxGetFixedUint16(0.0f);
-    sc.inY    = rsxGetFixedUint16(0.0f);
-
-    rsxSetTransferScaleMode(c, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
-    rsxSetTransferScaleSurface(c, &sc, &ds);
-}
-
 /* GX clears the EFB rectangle as part of a copy when the clear bit is set, and
  * it matters for more than tidiness. Mario Kart Wii's Mii render is bracketed
  * by two clearing copies; the first one is what puts the transparent
@@ -1054,28 +955,20 @@ static void efb_fill_color(int x, int y, int w, int h, u32 argb)
  * the frame's own opaque clear colour behind the face -- and the render-to-
  * texture pixels also stay in the frame the title is still building, as a
  * bright rectangle in the corner of the screen. */
-/* Clear the channels the pixel engine's update masks allow, in the copy's
- * rectangle. The 2D fill is exact to the rectangle but writes all four
- * channels, so it serves only when all of them are being cleared (an EFB
- * without alpha counts: its alpha is never read). One group alone goes
- * through the clear method, whose per-channel bits mask it, scissored to the
- * same rectangle by the caller.
+/* Clear the channels the pixel engine's update masks allow. The caller has set
+ * the scissor to the copy's rectangle, and the clear keeps to it. (mkwps3
+ * stretches a one-row strip of colour over the rectangle with the 2D engine
+ * instead; emulators round a source that thin away.)
  *
- * Mario Kart's post-processing depends on this. Its first copy -- the whole
- * scene to a half-size texture -- clears with only ALPHA updates on: the
- * scene's colour must survive, because everything after composites onto it.
- * Filling all four channels there erased the scene and left the frame rebuilt
- * from the half-size blur: dim, soft, the karts as shadows. */
-static void efb_clear_channels(gcmContextData *c, int x, int y, int w, int h,
-                               int c_on, int a_on, unsigned pf, u32 argb)
+ * The masks matter: Mario Kart's first copy -- the whole scene to a half-size
+ * texture -- clears with only ALPHA updates on, and the scene's colour must
+ * survive. An EFB without alpha counts as all channels: it is never read. */
+static void efb_clear_channels(gcmContextData *c, int c_on, int a_on, unsigned pf, u32 argb)
 {
-    if (c_on && (a_on || pf != 1u)) {
-        efb_fill_color(x, y, w, h, argb);
-        return;
-    }
+    u32 which = c_on ? (GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B) : 0u;
+    if (a_on || pf != 1u) which |= GCM_CLEAR_A;
     rsxSetClearColor(c, argb);
-    rsxClearSurface(c, c_on ? (GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B)
-                            : GCM_CLEAR_A);
+    rsxClearSurface(c, which);
 }
 
 static void efb_copy_clear(const BPCopy *copy, const GXState *g)
@@ -1149,7 +1042,7 @@ static void efb_copy_clear(const BPCopy *copy, const GXState *g)
         }
         if (!z_on) {
             if ((g_rsx.efb || y >= (int)g_rsx.height) && (c_on || a_on))
-                efb_clear_channels(c, x, y, w, h, c_on, a_on, pf,
+                efb_clear_channels(c, c_on, a_on, pf,
                                    copy->clear_color);
             /* The scissor is still the copy's rectangle. Mario Kart's bloom
              * clears like this (Z updates off) between passes, and the
@@ -1182,7 +1075,7 @@ static void efb_copy_clear(const BPCopy *copy, const GXState *g)
         int c_on = g->bp.blend.color_update != 0;
         int a_on = g->bp.blend.alpha_update != 0 && pf == 1u;
         if ((g_rsx.efb || y >= (int)g_rsx.height) && (c_on || a_on))
-            efb_clear_channels(c, x, y, w, h, c_on, a_on, pf,
+            efb_clear_channels(c, c_on, a_on, pf,
                                copy->clear_color);
     }
     pipeline_state_cache_invalidate();  /* masks/depth-write were poked raw */
