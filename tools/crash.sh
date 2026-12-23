@@ -2,7 +2,7 @@
 # crash.sh: what the last run on the Odin left behind: our log, and where and how it stopped, with names.
 R=$(cd "$(dirname "$0")/.." && pwd); S=/storage/EAB4-B680/ARMSX3; G=$S/config/dev_hdd0/game/NSMBPS301/USRDIR; O=$R/out/crash; mkdir -p "$O"
 A() { perl -e 'alarm 40; exec @ARGV' "$HOME/Library/Android/sdk/platform-tools/adb" -P 5038 -s "${ODIN:-192.168.1.208:44687}" "$@"; }
-A shell "cat $G/log.txt" > "$O/log.txt" & A shell "tail -c 3000000 $S/cache/ARMSX3.log" > "$O/armsx3.log" & A shell "tail -c 3000 $S/cache/TTY.log" > "$O/tty.txt" & wait
+A shell "head -c 400000 $G/log.txt; echo; echo ~~~~; tail -c 100000 $G/log.txt" > "$O/log.txt" & A shell "tail -c 3000000 $S/cache/ARMSX3.log" > "$O/armsx3.log" & A shell "tail -c 3000 $S/cache/TTY.log" > "$O/tty.txt" & wait
 echo "== log ($(wc -l < "$O/log.txt") lines)"; head -${1:-25} "$O/log.txt" | cut -c1-200; echo ...; tail -${2:-45} "$O/log.txt" | cut -c1-200
 echo "== console"; tail -8 "$O/tty.txt" | cut -c1-200
 python3 -I - "$R" "$O/armsx3.log" <<'P'

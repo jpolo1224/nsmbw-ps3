@@ -108,9 +108,19 @@ extern "C" void ps3_before_main(CpuContext* c) {
 }
 PPC_NATIVE_OVERRIDE_VOID(80004040, ps3_before_main, (CpuContext* ctx), (ctx));
 
+// The logs stop growing at 16 MB each: a loop that complains must not fill the player's disk.
+static _READ_WRITE_RETURN_TYPE (*s_write[2])(struct _reent*, void*, const char*, int);
+static size_t s_written[2];
+template <int I> static _READ_WRITE_RETURN_TYPE capped(struct _reent* r, void* c, const char* b, int n) {
+    if (s_written[I] > (16u << 20)) return n;
+    s_written[I] += size_t(n); return s_write[I](r, c, b, n);
+}
+template <int I> static void cap(FILE* f) { s_write[I] = f->_write; f->_write = capped<I>; }
+
 int main() {
     freopen(PS3_USRDIR "/log.txt", "w", stderr); setvbuf(stderr, nullptr, _IOLBF, 1024);
     freopen(PS3_USRDIR "/out.txt", "w", stdout); setvbuf(stdout, nullptr, _IOLBF, 1024);
+    cap<0>(stderr); cap<1>(stdout);
     ps3_log_err = stderr; ps3_log_out = stdout;
     setenv("HOME", PS3_USRDIR, 1);
     setenv("RECOMPLAUNCHER_DATA", PS3_USRDIR "/data", 1);  // where the port keeps its settings and saves

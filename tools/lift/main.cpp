@@ -5,8 +5,6 @@
 int main(int c, char** v) {
     if (c < 3) return 1;
     Lift l; if (!l.load(v[1])) return 1;
-    std::vector<uint32_t> hle;
-    if (c > 3) { FILE* f = fopen(v[3], "rb"); if (!f) return 1; uint8_t b[4]; while (fread(b, 1, 4, f) == 4) { uint32_t a = game::be32(b); if (a && !l.hle.count(a)) { l.hle[a] = int(hle.size()); hle.push_back(a); } } fclose(f); }
     // reached only from outside: the beginning, and what our code calls
     l.entries.insert(game::ENTRY);
     // of what our code names, only what begins a function: the port also names addresses of another game, and asks
@@ -18,6 +16,21 @@ int main(int c, char** v) {
         uint32_t w = word(a - 4), t = a - 4; while (!w && code(t - 4)) w = word(t -= 4);
         return w == 0x4E800020 || w == 0x4C000064 || w == 0x4E800420 || (w >> 26 == 18 && !(w & 1));
     };
+    // Our functions stand in for whole functions of the game. The port's shared code also names functions of Mario Kart
+    // Wii, whose addresses fall anywhere in this game (or in the empty words after a function): those are left out.
+    std::set<uint32_t> called, jumped;
+    for (int k = 0; k < l.im.codes; k++) for (uint32_t a = l.im.code[k].from; a < l.im.code[k].to; a += 4) {
+        const uint32_t w = word(a); const int op = w >> 26;
+        if (op == 18) (w & 1 ? called : jumped).insert((w & 2 ? 0 : a) + (int(w << 6) >> 6 & ~3));
+        if (op == 16) jumped.insert((w & 2 ? 0 : a) + (int16_t(w) & ~3));
+    }
+    auto whole = [&](uint32_t a) {
+        if (!code(a) || !word(a) || !begins(a)) return false;
+        return !jumped.count(a) || called.count(a) || !word(a - 4) || word(a) >> 16 == 0x9421;
+    };
+    std::vector<uint32_t> hle, notours;
+    if (c > 3) { FILE* f = fopen(v[3], "rb"); if (!f) return 1; uint8_t b[4]; while (fread(b, 1, 4, f) == 4) { uint32_t a = game::be32(b); if (!a || l.hle.count(a)) continue; if (!whole(a)) { notours.push_back(a); continue; } l.hle[a] = int(hle.size()); hle.push_back(a); } fclose(f); }
+    printf("%zu places for functions of ours, %zu of another game left out\n", hle.size(), notours.size());
     std::set<uint32_t> ours{game::ENTRY}, inside;
     if (c > 4) { FILE* f = fopen(v[4], "r"); if (!f) return 1; unsigned a; while (fscanf(f, "%x", &a) == 1) if (!(a & 3) && code(a)) { if (begins(a)) { l.entries.insert(a); ours.insert(a); } else inside.insert(a); } fclose(f); }
     l.run();
