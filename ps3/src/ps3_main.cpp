@@ -23,6 +23,7 @@ extern "C" { uint32_t g_dvdFstReservedBase = 0, g_dvdFstReservedSize = 0; }
 extern "C" void DVDInit_8015EA1C();
 extern "C" FILE *ps3_log_err, *ps3_log_out;  // ps3/compat/ps3compat.c
 
+extern "C" int ps3_picture_height(void), ps3_four_three(void), ps3_soft_picture(void);  // settings.cpp
 namespace {
 struct File { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
 File readFile(const char* name) {
@@ -76,6 +77,10 @@ void* run(void*) {
     if (!ps3_map_memory()) return nullptr;
     loadGame(); ps3_start_shared_block(); seedLowMemory();
     ps3_log("[ps3] the game is in memory\n");
+    // The toolkit's library takes no locks for thrown errors, nor for statics that are being made, and reading the
+    // settings uses both. So all of it is read here, before there is a second thread that might ask.
+    ps3_log("[ps3] picture: %d lines%s%s, HD textures %s\n", ps3_picture_height(), ps3_four_three() ? ", 4:3" : "", ps3_soft_picture() ? ", copy filter" : "",
+            settings_overlay::settings::TextureReplacements() ? "on" : "off");
     gx::start();
     DVDInit_8015EA1C();
     InitializePersistentCpuContext();
