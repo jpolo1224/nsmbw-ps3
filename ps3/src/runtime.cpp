@@ -52,8 +52,7 @@ void ps3_log(const char* f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f
 bool ps3_map_memory() {
     auto share = [](uint32_t where, uint32_t size) {
         uint32_t id = 0;
-        const uint64_t page = size < 0x100000 ? 0x200 : 0x400;  // 64 KB or 1 MB
-        { lv2syscall4(332, 0xFFFF000000000000ull, size, page, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
+        { lv2syscall4(332, 0xFFFF000000000000ull, size, 0x400, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
         { lv2syscall3(334, where, id, 0x40000); if (int32_t(p1)) { ps3_log("[ps3] cannot map %08x: %x\n", where, uint32_t(p1)); return false; } }
         std::memset(reinterpret_cast<void*>(uintptr_t(where)), 0, size);
         return true;
@@ -61,7 +60,7 @@ bool ps3_map_memory() {
     uint32_t got = 0;
     // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
     { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
-    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(game::LOCKED_CACHE, 0x10000);
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size);
 }
 
 // The word at every place the game's code can jump to holds where that code went.

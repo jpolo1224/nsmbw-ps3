@@ -14,7 +14,7 @@ void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 namespace MemoryInline {
 constexpr bool IsMmioAddress(uint32_t a) { return a >= 0xCC000000u && a < 0xCE000000u; }
 constexpr bool IsGpuFifoAddress(uint32_t a) { return a >= 0xCC008000u && a < 0xCC008100u; }
-constexpr uint32_t LOCKED_CACHE = 0x98000000u;  // ps3/src/game_image.h: stands for the Wii's 0xE0000000
+constexpr uint32_t LOCKED_CACHE = 0x93FF0000u;  // ps3/src/game_image.h: stands for the Wii's 0xE0000000
 constexpr bool InLockedCache(uint32_t a, size_t n) { return ((a & 0xFFFF0000u) == 0xE0000000u || (a & 0xFFFF0000u) == LOCKED_CACHE) && (a & 0xFFFFu) + n <= 0x4000u; }
 inline bool Mapped(uint32_t a, size_t n) {
     if (InLockedCache(a, n)) return true;
