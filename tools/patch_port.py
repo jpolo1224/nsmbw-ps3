@@ -33,3 +33,6 @@ patch("runtime/include/memory.h", "memory.h", ("kMem2Size = 128u * 1024u * 1024u
 # The disc's list of files: the plain way to shorten a path. The other one asks the console about every folder of every path
 patch("runtime/src/hle/storage/dvd.cpp", os.path.join(port, "runtime/src/hle/storage/dvd.cpp"),
     ("const fs::path relative = fs::relative(entry.path(), root, entryEc);", "const fs::path relative = entry.path().lexically_relative(root);"))
+# A transfer from the serial port clears the buffer it is given: at the game's own address, not at the PC's copy of it
+patch("runtime/src/hle/exi.cpp", os.path.join(port, "runtime/src/hle/exi.cpp"),
+    ("std::memset(MKW_FLAT_GUEST_BASE + mar, 0, length);", "if (uint8_t* p = MemoryInline::GetPointerFast(mar | 0x80000000u, length)) std::memset(p, 0, length);"))
