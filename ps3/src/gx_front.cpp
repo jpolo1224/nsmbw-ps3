@@ -191,6 +191,9 @@ void skipCopy(uint32_t w) {
     s_skip.copies++;
 }
 void skipPicture() {
+    // for trying this out where everything is fast: the file holds how many milliseconds each picture shall take longer
+    static const unsigned slower = [] { unsigned n = 0; if (FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/slower.txt", "r")) { if (std::fscanf(f, "%u", &n) != 1 || n > 100) n = 0; std::fclose(f); ps3_log("[gx] every picture takes %u ms longer, as asked\n", n); } return n; }();
+    if (slower && !s_skip.now) usleep(slower * 1000);
     const uint64_t t = ticks(); const double hz = rsx_display_hz();
     const int64_t refresh = int64_t(79800000.0 / (hz > 0.0 ? hz : 59.94)), took = int64_t(t - s_skip.at);
     if (!s_skip.now) s_skip.slow = took - int64_t(s_idle - s_skip.idle) > refresh * 9 / 10;
