@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
-#include <sys/lv2_syscall.h>
+#include <ppu-lv2.h>
+#include <unistd.h>
+#include <vector>
 
 extern "C" {
 extern const uint8_t ps3_game_code[];
