@@ -6,7 +6,6 @@
 #include <cstring>
 #include <io/pad.h>
 
-extern "C" uint32_t g_nsmbwCurrentSceneProfile;
 extern "C" int rsx_xmb_menu_open(void);
 
 namespace {
@@ -59,14 +58,20 @@ bool hintList() {
     return false;
 }
 enum Place { MENU, MAP, COURSE, HINTS };
-Place place() {
-    const uint32_t scene = g_nsmbwCurrentSceneProfile;
+Place find() {
+    const uint32_t scene = word(NSMBW_VA(0x80428A42u) - 2u) & 0xFFFFu;  // dScene_c::m_nowScene: 3 the map, 5 a course
     const bool paused = word(NSMBW_VA(0x8042A228u)) & 5;
     if (scene == 3) return paused ? MENU : MAP;
     if (scene != 5) return MENU;
     const uint32_t mode = word(NSMBW_VA(0x80315E90u) + 8u);
     if (mode == 2 || mode == 3) return MENU;  // the title
     return hintList() ? HINTS : paused ? MENU : COURSE;
+}
+Place place() {
+    static int last = -1;
+    const Place p = find();
+    if (p != last) { static const char* const name[] = {"a menu", "the map", "a course", "the hint movies"}; last = p; ps3_log("[pad] the buttons are those of %s\n", name[p]); }
+    return p;
 }
 }
 
