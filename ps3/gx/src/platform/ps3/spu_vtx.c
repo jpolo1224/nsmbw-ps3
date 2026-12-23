@@ -11,6 +11,7 @@
  * disabled for the session and everything falls back to PPU decoding.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <malloc.h>
@@ -205,6 +206,33 @@ static u8 *arena_alloc(u32 bytes, u32 *io_off_out)
     return s_arena + phys;
 }
 
+/* Room for converted shapes that stay as they are from picture to picture
+ * (gx_render.c: RunKept). Handed out from the start on; given back all at once. */
+static u8 *s_keep;
+static u32 s_keep_off, s_keep_bytes;
+u32 g_keep_used;
+static void keep_init(void)
+{
+    u32 mb;
+    for (mb = 8; mb >= 2 && !s_keep; mb /= 2) {
+        s_keep = (u8 *)memalign(1024 * 1024, mb << 20);
+        if (s_keep && gcmMapMainMemory(s_keep, mb << 20, &s_keep_off) != 0) { free(s_keep); s_keep = NULL; }
+        if (s_keep) s_keep_bytes = mb << 20;
+    }
+    LOG_INFO(LOG_CORE, "spu_vtx: %u MB for shapes that do not change", (unsigned)(s_keep_bytes >> 20));
+}
+u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off_out)
+{
+    u8 *p;
+    bytes = (bytes + 127u) & ~127u;
+    if (!s_keep || g_keep_used + bytes > s_keep_bytes) return NULL;
+    p = s_keep + g_keep_used;
+    *io_off_out = s_keep_off + g_keep_used;
+    g_keep_used += bytes;
+    return p;
+}
+void spu_vtx_keep_reset(void) { g_keep_used = 0; }
+
 void spu_vtx_init(void)
 {
     /* On unless /dev_hdd0/tmp/mkwii-nospu.txt exists, which puts all the
@@ -314,6 +342,7 @@ void spu_vtx_init(void)
         }
     }
     s_on = 1;
+    keep_init();
     LOG_INFO(LOG_CORE, "spu_vtx: ONLINE with %u consumer(s) "
              "(heartbeat ok, arena io=%08x)", s_nspu, s_arena_off);
 }

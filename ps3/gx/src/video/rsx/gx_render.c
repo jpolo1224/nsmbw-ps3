@@ -4532,6 +4532,154 @@ static void run_singly(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
 #define RUN_CHUNK_VERTS 256u
 #define RUN_MAX_CHUNKS  48u
 
+/* Converted shapes that are kept.
+ *
+ * Most of a picture is shapes that were in the last one too, out of the same
+ * memory: on the world map converting them again took four SPUs half their
+ * time. A shape that has been drawn from unchanged memory is converted into
+ * room of its own once, and drawn from there until its memory changes.
+ *
+ * What says it changed: the game's cache flushes and DMA (dirty_since) over
+ * the shape's commands and exactly the array elements it uses; one of eight
+ * sample words, a different one each picture; and, in case something slips
+ * past both, a fresh conversion about once a second. A shape that keeps
+ * changing is left alone for longer each time. Jointed shapes are never kept:
+ * their corners depend on the matrices. */
+#define KEPT_MAX    2048u
+#define KEPT_PROBES 8u
+#define KEPT_RANGES (SPU_VTX_MAX_ATTRS + 1u)
+#define KEPT_VERTS_A_PICTURE 8192u
+typedef struct {
+    u32 cmd, bytes, sig;        /* cmd 0: free */
+    u32 used, made, retry, seq;
+    u8 *dst, *idx;
+    u32 io_off, idx_off, room_v, room_i;
+    u32 vtot, itot, first_pos;
+    u8  first_op, ready, fails, nr;
+    struct { u32 a, len; } r[KEPT_RANGES];
+    u32 at[8], word[8];
+} RunKept;
+static RunKept s_kept[KEPT_MAX];
+static u32 s_kept_frame, s_kept_verts;      /* converted to keep this picture  */
+static u32 s_kept_reset;                    /* picture the room was given back */
+static int s_kept_waiting;
+u64 g_kept_hits, g_kept_made, g_kept_changed, g_kept_full;
+
+static u32 kept_sig(const GXCPRegs *cp, unsigned vat)
+{
+    u32 h = 2166136261u, i;
+#define KMIX(v) (h = (h ^ (u32)(v)) * 16777619u, h ^= h >> 13)
+    KMIX(vat); KMIX(cp->vcd_lo); KMIX(cp->vcd_hi);
+    KMIX(cp->vat_a[vat]); KMIX(cp->vat_b[vat]); KMIX(cp->vat_c[vat]);
+    for (i = 0; i < 12u; i++) {
+        const u32 m = i < 4u ? cp->vcd_lo >> (9u + 2u * i) & 3u : cp->vcd_hi >> (2u * (i - 4u)) & 3u;
+        if (m >= 2u) { KMIX(cp->array_base[i]); KMIX(cp->array_stride[i]); }
+    }
+#undef KMIX
+    return h;
+}
+
+static RunKept *kept_find(u32 cmd, u32 bytes, u32 sig)
+{
+    u32 i, h = (cmd >> 5) * 2654435761u ^ sig;
+    RunKept *old = NULL;
+    for (i = 0; i < KEPT_PROBES; i++) {
+        RunKept *e = &s_kept[(h + i) & (KEPT_MAX - 1u)];
+        if (e->cmd == cmd && e->bytes == bytes && e->sig == sig) { e->used = s_tex_frame; return e; }
+        if (!e->cmd) { old = e; break; }
+        if (s_tex_frame - e->used > 120u && (!old || e->used < old->used)) old = e;
+    }
+    if (!old) return NULL;
+    memset(old, 0, sizeof *old);            /* its room comes back with the rest */
+    old->cmd = cmd; old->bytes = bytes; old->sig = sig;
+    old->used = s_tex_frame;
+    old->retry = s_tex_frame + 2u;          /* seen again first: many are drawn once */
+    return old;
+}
+
+static int kept_clean(RunKept *e)
+{
+    const u32 now = dirty_seq(), k = s_tex_frame & 7u;
+    u32 i;
+    if (e->at[k] && mem_read32(e->at[k]) != e->word[k]) return 0;
+    if (e->seq == now) return 1;
+    for (i = 0; i < e->nr; i++)
+        if (dirty_since(e->r[i].a, e->r[i].len, e->seq)) return 0;
+    e->seq = now;
+    return 1;
+}
+
+/* Room in the store for `e`; 0 if there is none now. */
+static int kept_room(RunKept *e, u32 vtot, u32 itot)
+{
+    extern u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off);
+    extern void spu_vtx_keep_reset(void);
+    extern u32 rsx_fence_done(void);
+    if (s_kept_waiting) {                   /* the RSX may still be reading the old ones */
+        if ((s32)(rsx_fence_done() - (s_kept_reset + 1u)) < 0) return 0;
+        spu_vtx_keep_reset();
+        s_kept_waiting = 0;
+    }
+    if (e->dst && e->room_v >= vtot && e->room_i >= itot) return 1;
+    e->dst = spu_vtx_keep_alloc(vtot * SPU_RV_BYTES, &e->io_off);
+    e->idx = e->dst ? spu_vtx_keep_alloc(itot * 2u + 16u, &e->idx_off) : NULL;
+    if (e->idx) { e->room_v = vtot; e->room_i = itot; return 1; }
+    e->dst = NULL;
+    e->retry = s_tex_frame + 60u;
+    if (s_tex_frame - s_kept_reset > 900u) {    /* a new place: begin again */
+        g_kept_full++;
+        memset(s_kept, 0, sizeof s_kept);
+        s_kept_reset = s_tex_frame;
+        s_kept_waiting = 1;
+    }
+    return 0;
+}
+
+/* Which memory the shape is made of: its commands and, for each array, the
+ * elements between the lowest and the highest index in them. */
+static void kept_ranges(RunKept *e, const SpuVtxJob *j, u32 vsize)
+{
+    u32 off[SPU_VTX_MAX_ATTRS], mn[SPU_VTX_MAX_ATTRS], mx[SPU_VTX_MAX_ATTRS];
+    u32 a, at = 0, pos = 0, n, v, i, na = 0;
+    u8 op;
+    for (a = 0; a < j->nattrs && a < SPU_VTX_MAX_ATTRS; a++) {
+        const SpuVtxAttr *t = &j->attr[a];
+        if (t->kind == SVA_END) break;
+        off[a] = at; mn[a] = 0xFFFFFFFFu; mx[a] = 0; na = a + 1u;
+        if (t->kind == SVA_PNMTXIDX || t->kind == SVA_TEXMTXIDX) at += 1;
+        else if (t->mode != SVM_DIRECT) at += t->mode == SVM_IDX8 ? 1u : 2u;
+        else if (t->kind == SVA_COL0 || t->kind == SVA_COL1)
+            at += t->fmt == SVC_RGB565 || t->fmt == SVC_RGBA4 ? 2u : t->fmt == SVC_RGB8 || t->fmt == SVC_RGBA6 ? 3u : 4u;
+        else at += (u32)t->count * (t->fmt <= SVF_S8 ? 1u : t->fmt <= SVF_S16 ? 2u : 4u);
+    }
+    while (run_next(e->cmd, e->bytes, vsize, &pos, &op, &n)) {
+        for (a = 0; a < na; a++) {
+            const SpuVtxAttr *t = &j->attr[a];
+            u32 p = e->cmd + pos + 3u + off[a];
+            if (t->mode == SVM_DIRECT || t->kind == SVA_PNMTXIDX || t->kind == SVA_TEXMTXIDX) continue;
+            for (v = 0; v < n; v++, p += vsize) {
+                const u32 x = t->mode == SVM_IDX8 ? mem_read8(p) : mem_read16(p);
+                if (x < mn[a]) mn[a] = x;
+                if (x > mx[a]) mx[a] = x;
+            }
+        }
+        pos += 3u + n * vsize;
+    }
+    e->nr = 0;
+    e->r[e->nr].a = e->cmd; e->r[e->nr++].len = e->bytes;
+    for (a = 0; a < na; a++) {
+        const SpuVtxAttr *t = &j->attr[a];
+        if (t->mode == SVM_DIRECT || t->kind == SVA_PNMTXIDX || t->kind == SVA_TEXMTXIDX || mn[a] > mx[a]) continue;
+        e->r[e->nr].a = (u32)t->array_ea + mn[a] * t->stride;
+        e->r[e->nr++].len = (mx[a] - mn[a] + 1u) * t->stride;
+    }
+    for (i = 0; i < 8u; i++) {
+        const u32 k = i % e->nr, len = e->r[k].len;
+        e->at[i] = len < 8u ? 0u : (e->r[k].a + (len - 8u) / 8u * i + 3u) & ~3u;
+        if (e->at[i]) e->word[i] = mem_read32(e->at[i]);
+    }
+}
+
 static void run_issue(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
                       u32 cmd_bytes, u32 prims, u32 verts, u32 nidx, u32 vsize)
 {
@@ -4551,10 +4699,29 @@ static void run_issue(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
     u64 skin = 0;
     u8 *dst, *idx, op, first_op = 0;
     u32 first_pos = 0;
+    RunKept *kept = NULL;
 
     (void)verts; (void)nidx;
     if (prims < 2)
         goto singly;
+    if (s_kept_frame != s_tex_frame) { s_kept_frame = s_tex_frame; s_kept_verts = 0; }
+    if (!(g->parser.cp.vcd_lo & 1u) && (kept = kept_find(cmd_addr, cmd_bytes, kept_sig(&g->parser.cp, vat))) != NULL) {
+        if (kept->ready) {
+            if (!kept_clean(kept)) {
+                /* Left alone long enough that the RSX is done with the old one. */
+                g_kept_changed++;
+                kept->ready = 0;
+                kept->retry = s_tex_frame + (8u << (kept->fails < 7u ? kept->fails++ : 7u));
+            } else if (s_tex_frame - kept->made < 64u + (kept->sig & 31u) || s_kept_verts >= KEPT_VERTS_A_PICTURE) {
+                g_kept_hits++;
+                io_off = kept->io_off; idx_off = kept->idx_off;
+                vtot = kept->vtot; itot = kept->itot;
+                first_op = kept->first_op; first_pos = kept->first_pos;
+                goto issue;
+            }
+        }
+        if (!kept->ready && ((s32)(s_tex_frame - kept->retry) < 0 || s_kept_verts >= KEPT_VERTS_A_PICTURE)) kept = NULL;
+    }
     while (run_next(cmd_addr, cmd_bytes, vsize, &pos, &op, &n)) {
         if (nch == 0) { first_op = op; first_pos = pos; }
         if (nch == 0 || (ch[nch - 1].verts && ch[nch - 1].verts + n > RUN_CHUNK_VERTS)) {
@@ -4576,8 +4743,18 @@ static void run_issue(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
     }
     if (!nch || itot == 0 || vtot > 0xFFFFu)
         goto singly;
-    dst = spu_vtx_reserve(vtot, &io_off);
-    idx = dst ? spu_vtx_reserve_idx(itot, &idx_off) : NULL;
+    if (kept && !kept_room(kept, vtot, itot))
+        kept = NULL;
+    if (kept) {
+        kept->ready = 0;
+        kept->seq = dirty_seq();            /* before anyone reads the memory */
+        dst = kept->dst; io_off = kept->io_off;
+        idx = kept->idx; idx_off = kept->idx_off;
+        s_kept_verts += vtot;
+    } else {
+        dst = spu_vtx_reserve(vtot, &io_off);
+        idx = dst ? spu_vtx_reserve_idx(itot, &idx_off) : NULL;
+    }
     if (!idx)
         goto singly;
     prof_enter(PH_SPUJOB);
@@ -4608,7 +4785,16 @@ static void run_issue(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
         vfirst += (ch[k].verts + 1u) & ~1u;
         ifirst += cn;
     }
+    if (kept) {
+        kept_ranges(kept, &job, vsize);
+        kept->vtot = vtot; kept->itot = itot;
+        kept->first_op = first_op; kept->first_pos = first_pos;
+        kept->made = s_tex_frame;
+        kept->ready = 1;
+        g_kept_made++;
+    }
     prof_exit();
+issue:
     s_run.active  = 1;
     s_run.io_off  = io_off;
     s_run.idx_off = idx_off;
