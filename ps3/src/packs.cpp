@@ -24,6 +24,9 @@
 #include "packs.h"
 #include "ps3_runtime.h"
 #define port_log ps3_log
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#include "bcdec.h"  // MIT or public domain: for BC7, which a PS3 cannot draw from
 namespace gx { void encodeBlock(int format, const uint8_t* rgba, uint8_t* out); }  // bcenc.cpp: 1 DXT1, 3 DXT5
 
 namespace {
@@ -254,12 +257,19 @@ const char kMagic[9] = "NSMHD001";
 bool firstLevel(const Entry& e, HdPicture& p, Bytes& px, Bytes& blocks) {
     Source s;
     uint8_t h[128];
+    bool bc7 = false, plain = false;
     if (e.size < 128 || !s.open(e) || !s.read(h, 128) || memcmp(h, "DDS ", 4)) return false;
     const uint32_t W = le32(h + 16), H = le32(h + 12);
     if (!memcmp(h + 84, "DXT1", 4)) p.dxt5 = false;
     else if (!memcmp(h + 84, "DXT5", 4)) p.dxt5 = true;
+    else if (!memcmp(h + 84, "DX10", 4)) {
+        uint8_t more[20];
+        if (!s.read(more, 20) || le32(more) < 97 || le32(more) > 99) return false;
+        bc7 = p.dxt5 = true;
+    } else if (!(le32(h + 80) & 4) && le32(h + 88) == 32 && le32(h + 92) == 0xFF0000 && le32(h + 100) == 0xFF) plain = p.dxt5 = true;  // BGRA
     else return false;
-    if (!W || !H || W > 8192 || H > 8192 || W < e.w || H < e.h || e.size < 128 + uint64_t(blockBytes(W, H, p.dxt5))) return false;
+    const bool own = !bc7 && !plain;  // blocks a PS3 can use as they are
+    if (!W || !H || W > 8192 || H > 8192 || W < e.w || H < e.h || e.size < 128 + (plain ? uint64_t(W) * H * 4 : uint64_t(blockBytes(W, H, p.dxt5)))) return false;
     p.linear = !(power2(W) && power2(H));
     if (p.linear && power2(e.w) && power2(e.h)) return false;  // the original may repeat, and has smaller levels
     const uint32_t times = p.linear ? 2 : 4;
@@ -268,15 +278,22 @@ bool firstLevel(const Entry& e, HdPicture& p, Bytes& px, Bytes& blocks) {
     const uint32_t w = p.w = W / f, hh = p.h = H / f, bw = (W + 3) / 4, unit = p.dxt5 ? 16 : 8;
     if (std::max(w, hh) > MOST) return false;
     px.assign(size_t(w) * hh * 4, 0);
-    Bytes row(size_t(bw) * unit), lines(size_t(bw) * 4 * 4 * 4);
-    if (f == 1) blocks.reserve(blockBytes(W, H, p.dxt5));
+    Bytes row(plain ? size_t(W) * 4 : size_t(bw) * unit), lines(size_t(bw) * 4 * 4 * 4);
+    if (f == 1 && own) blocks.reserve(blockBytes(W, H, p.dxt5));
     struct Sum { uint32_t plain[3], weighted[3], a; uint8_t least, most; };
     std::vector<Sum> sums(f > 1 ? w : 0);
     const size_t pitch = size_t(bw) * 16;
     for (uint32_t y = 0; y < H; y += 4) {
-        if (!s.read(row.data(), row.size())) return false;
-        if (f == 1) blocks.insert(blocks.end(), row.begin(), row.end());
-        for (uint32_t b = 0; b < bw; b++) decode(&row[size_t(b) * unit], p.dxt5, &lines[size_t(b) * 16], pitch);
+        if (plain) {
+            for (uint32_t r = 0; r < std::min(4u, H - y); r++) {
+                if (!s.read(row.data(), row.size())) return false;
+                uint8_t* o = &lines[r * pitch];
+                for (uint32_t x = 0; x < W * 4; x += 4) { o[x] = row[x + 2]; o[x + 1] = row[x + 1]; o[x + 2] = row[x]; o[x + 3] = row[x + 3]; }
+            }
+        } else if (!s.read(row.data(), row.size())) return false;
+        if (f == 1 && own) blocks.insert(blocks.end(), row.begin(), row.end());
+        if (bc7) for (uint32_t b = 0; b < bw; b++) bcdec_bc7(&row[size_t(b) * 16], &lines[size_t(b) * 16], int(pitch));
+        else if (own) for (uint32_t b = 0; b < bw; b++) decode(&row[size_t(b) * unit], p.dxt5, &lines[size_t(b) * 16], pitch);
         for (uint32_t r = y; r < std::min(y + 4, H); r++) {
             const uint8_t* in = &lines[(r - y) * pitch];
             if (f == 1) { memcpy(&px[size_t(r) * w * 4], in, size_t(w) * 4); continue; }
@@ -297,6 +314,10 @@ bool firstLevel(const Entry& e, HdPicture& p, Bytes& px, Bytes& blocks) {
                 o += 4;
             }
         }
+    }
+    if (!own) {  // half the size when nothing in it is see-through
+        p.dxt5 = false;
+        for (size_t i = 3; i < px.size() && !p.dxt5; i += 4) p.dxt5 = px[i] != 255;
     }
     return true;
 }
