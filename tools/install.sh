@@ -13,5 +13,6 @@ A shell "mkdir -p $G/USRDIR/disc"
 P=$R/ext/NSMBWiicompiled/runtime/assets
 [ "$(A shell "ls $G/USRDIR/dsp_coef.bin $G/USRDIR/wii_bootstrap/shared2/wc24/misc.bin 2>/dev/null | wc -l" | tr -d ' \r')" = 2 ] || { A shell "mkdir -p $G/USRDIR/wii_bootstrap"; A push "$P/wii/shared2" "$G/USRDIR/wii_bootstrap/" 2>&1 | tail -1; A push "$P/dsp/dsp_coef.bin" "$G/USRDIR/dsp_coef.bin" 2>&1 | tail -1; }
 A push "$R/out/pkg/PARAM.SFO" "$G/PARAM.SFO" 2>&1 | tail -1
+A push "$R/art/ICON0.PNG" "$R/art/PIC1.PNG" "$G/" 2>&1 | tail -1
 A push "$R/out/EBOOT.BIN" "$G/USRDIR/EBOOT.BIN" 2>&1 | tail -1
 a=$(A shell "md5sum $G/USRDIR/EBOOT.BIN" | cut -d' ' -f1); b=$(md5 -q "$R/out/EBOOT.BIN"); [ "$a" = "$b" ] && echo "installed $a" || echo "MISMATCH $a $b"
