@@ -48,4 +48,5 @@ problems | tee "$O/left.txt" | head -20
 [ -s "$O/left.txt" ] && exit 1
 tail -3 "$O/link.log"
 "$B-size" "$R/out/nsmbw.elf"
-python3 -I "$R/tools/finish.py" "$R/out/nsmbw.elf" "$R/out/game/tables.bin" "$R/out/EBOOT.BIN"
+"$B-objcopy" --strip-debug "$R/out/nsmbw.elf" "$O/small.elf"
+python3 -I "$R/tools/finish.py" "$O/small.elf" "$R/out/game/tables.bin" "$R/out/EBOOT.BIN"

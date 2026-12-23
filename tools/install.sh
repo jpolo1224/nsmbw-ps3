@@ -1,0 +1,12 @@
+#!/bin/bash
+# install.sh [disc|force]: puts the program (and with "disc", the game's files) on the Odin, unless a game is running there.
+R=$(cd "$(dirname "$0")/.." && pwd); S=/storage/EAB4-B680/ARMSX3; G=$S/config/dev_hdd0/game/NSMBPS301
+A() { "$HOME/Library/Android/sdk/platform-tools/adb" -P 5038 -s "${ODIN:-192.168.1.208:44687}" "$@"; }
+A get-state >/dev/null || exit 1
+last=$(A shell "tail -c 3000000 $S/cache/ARMSX3.log" | grep -aE "Quit with|Booting|SYS: Path: |Boot successful" | tail -1 | cut -c1-120); echo "last event: $last"
+if [ -n "$(A shell pidof com.armsx3)" ] && ! grep -q "Quit with" <<<"$last" && [ "$1" != force ]; then echo "NOT INSTALLED: a game looks open"; exit 1; fi
+A shell "mkdir -p $G/USRDIR/disc"
+[ "$1" = disc ] && { A push "$R/disc/E2/sys" "$R/disc/E2/files" "$G/USRDIR/disc/" 2>&1 | tail -1; }
+A push "$R/out/pkg/PARAM.SFO" "$G/PARAM.SFO" 2>&1 | tail -1
+A push "$R/out/EBOOT.BIN" "$G/USRDIR/EBOOT.BIN" 2>&1 | tail -1
+a=$(A shell "md5sum $G/USRDIR/EBOOT.BIN" | cut -d' ' -f1); b=$(md5 -q "$R/out/EBOOT.BIN"); [ "$a" = "$b" ] && echo "installed $a" || echo "MISMATCH $a $b"
