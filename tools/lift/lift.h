@@ -27,6 +27,7 @@ struct Lift {
     struct Trap { uint32_t at, w; }; std::vector<Trap> traps;
     std::map<int, int> spr;                   // special registers kept in the shared block
     std::map<std::string, int> count; std::map<std::string, std::vector<uint32_t>> odd;
+    std::set<uint32_t> hardware;              // instructions that touch the Wii's hardware or its uncached view of memory, which we stand in for
     std::vector<uint8_t> save;                // per instruction: part of saving or restoring a whole float register
     bool load(const std::string& disc);
     void run();

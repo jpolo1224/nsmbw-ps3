@@ -14,6 +14,10 @@ constexpr Module modules[4] = {{"d_profileNP", 0x80768500u}, {"d_basesNP", 0x807
 constexpr uint32_t ENTRY = 0x80004050u, SDA = 0x8042F680u, SDA2 = 0x80433080u;
 // what the start code copies and clears: a table that lies among the code, and has to stay as it is
 constexpr Range START_TABLE = {0x80006618u, 0x800066C0u};
+// The Wii's processor can turn part of its cache into 16 KB of memory at 0xE0000000. On a PS3 that address is taken, so
+// it is ordinary memory at another one, and the functions that use it get that address.
+constexpr uint32_t LOCKED_CACHE = 0x98000000u, WII_LOCKED_CACHE = 0xE0000000u;
+constexpr Range LOCKED_CACHE_USERS[] = {{0x801AC5D0u, 0x801AC710u}, {0x80250230u, 0x80250D00u}, {0x8025A520u, 0x8025A780u}};
 
 struct Image {
     uint8_t* mem;          // stands for MEM1

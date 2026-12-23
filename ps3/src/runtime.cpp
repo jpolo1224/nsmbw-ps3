@@ -52,7 +52,8 @@ void ps3_log(const char* f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f
 bool ps3_map_memory() {
     auto share = [](uint32_t where, uint32_t size) {
         uint32_t id = 0;
-        { lv2syscall4(332, 0xFFFF000000000000ull, size, 0x400, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
+        const uint64_t page = size < 0x100000 ? 0x200 : 0x400;  // 64 KB or 1 MB
+        { lv2syscall4(332, 0xFFFF000000000000ull, size, page, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
         { lv2syscall3(334, where, id, 0x40000); if (int32_t(p1)) { ps3_log("[ps3] cannot map %08x: %x\n", where, uint32_t(p1)); return false; } }
         std::memset(reinterpret_cast<void*>(uintptr_t(where)), 0, size);
         return true;
@@ -60,7 +61,7 @@ bool ps3_map_memory() {
     uint32_t got = 0;
     // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
     { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
-    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size);
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(game::LOCKED_CACHE, 0x10000);
 }
 
 // The word at every place the game's code can jump to holds where that code went.
@@ -153,6 +154,25 @@ extern "C" void ps3_trap_dispatch(uint32_t i, CpuContext* c) {
         if (op & 1) c->gpr[a] = e;
         return;
     }
+    unsigned form = op >= 32 && op < 56 && op != 46 && op != 47 ? op : 0;
+    if (op == 31) switch (x) {
+        case 23: form = 32; break; case 55: form = 33; break; case 87: form = 34; break; case 119: form = 35; break; case 279: form = 40; break; case 311: form = 41; break;
+        case 343: form = 42; break; case 375: form = 43; break; case 151: form = 36; break; case 183: form = 37; break; case 215: form = 38; break; case 247: form = 39; break;
+        case 407: form = 44; break; case 439: form = 45; break; case 535: form = 48; break; case 567: form = 49; break; case 599: form = 50; break; case 631: form = 51; break;
+        case 663: form = 52; break; case 695: form = 53; break; case 727: form = 54; break; case 759: form = 55; break;
+    }
+    if (form) {  // a register of the hardware, or memory seen without the cache
+        const uint32_t e = (a ? ra : 0) + (op == 31 ? rb : uint32_t(int32_t(int16_t(w)))), v = d == 2 ? game::SDA2 : c->gpr[d];
+        if (form & 1) c->gpr[a] = e;
+        switch (form & ~1u) {
+            case 32: c->gpr[d] = Memory::Read32(e); break; case 34: c->gpr[d] = Memory::Read8(e); break;
+            case 40: c->gpr[d] = Memory::Read16(e); break; case 42: c->gpr[d] = uint32_t(int32_t(int16_t(Memory::Read16(e)))); break;
+            case 36: Memory::Write32(e, v); break; case 38: Memory::Write8(e, uint8_t(v)); break; case 44: Memory::Write16(e, uint16_t(v)); break;
+            case 48: c->fpr[d].d = at<double>(PS1 + 8 * d) = Memory::ReadFloat32(e); break; case 52: Memory::WriteFloat32(e, c->fpr[d].d); break;
+            case 50: c->fpr[d].d = Memory::ReadFloat64(e); break; case 54: Memory::WriteFloat64(e, c->fpr[d].d); break;
+        }
+        return;
+    }
     if (op == 4 && x != 1014) {
         const unsigned x6 = x & 63;
         if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) {
@@ -181,14 +201,49 @@ const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint3
     return &r;
 }
 
+// The Wii's hardware: the port keeps its registers. What it does not know reads as 0 and is named once in the log.
+#define REG32(X) X(PI) X(IPC) X(SI) X(EXI) X(AI) X(DI) X(HW) X(DSP)
+#define REG16(X) X(MI) X(DSP) X(VI) X(CP) X(PE)
+extern "C" {
+#define X(n) bool n##_HLE_TryRead32(uint32_t, uint32_t*); bool n##_HLE_TryWrite32(uint32_t, uint32_t);
+REG32(X)
+#undef X
+#define X(n) bool n##_HLE_TryRead16(uint32_t, uint16_t*); bool n##_HLE_TryWrite16(uint32_t, uint16_t);
+REG16(X)
+#undef X
+}
 namespace MemoryInline {
-uint32_t HardwareRead(uint32_t a, uint32_t) {
-    static uint32_t last; if (a != last) { last = a; ps3_log("[hardware] read %08x\n", a); }
+static bool firstTime(uint32_t a) {
+    static uint32_t seen[64]; static unsigned n;
+    for (unsigned i = 0; i < n; i++) if (seen[i] == a) return false;
+    if (n < 64) seen[n++] = a;
+    return n < 64;
+}
+uint32_t HardwareRead(uint32_t a, uint32_t size) {
+    if (size == 4) { uint32_t v = 0;
+#define X(n) if (n##_HLE_TryRead32(a, &v)) return v;
+        REG32(X)
+#undef X
+    } else if (size == 2) { uint16_t v = 0;
+#define X(n) if (n##_HLE_TryRead16(a, &v)) return v;
+        REG16(X)
+#undef X
+    }
+    if (firstTime(a)) ps3_log("[hardware] read %08x (%u bytes)\n", a, size);
     return 0;
 }
 void HardwareWrite(uint32_t a, uint32_t v, uint32_t size) {
-    if (IsGpuFifoAddress(a)) { if (size == 4) GX_HLE_FIFO_Write32(v); else if (size == 2) GX_HLE_FIFO_Write16(uint16_t(v)); else GX_HLE_FIFO_Write8(uint8_t(v)); return; }
-    static uint32_t last; if (a != last) { last = a; ps3_log("[hardware] write %08x = %x\n", a, v); }
+    if (IsGpuFifoAddress(a)) { drainFifo(); if (size == 4) GX_HLE_FIFO_Write32(v); else if (size == 2) GX_HLE_FIFO_Write16(uint16_t(v)); else GX_HLE_FIFO_Write8(uint8_t(v)); return; }
+    if (size == 4) {
+#define X(n) if (n##_HLE_TryWrite32(a, v)) return;
+        REG32(X)
+#undef X
+    } else if (size == 2) {
+#define X(n) if (n##_HLE_TryWrite16(a, uint16_t(v))) return;
+        REG16(X)
+#undef X
+    }
+    if (firstTime(a | 1)) ps3_log("[hardware] write %08x = %x (%u bytes)\n", a, v, size);
 }
 }
 // The port's functions also use physical (0x0...) and uncached (0xC...) addresses.

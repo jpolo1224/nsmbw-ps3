@@ -15,7 +15,7 @@ struct Bad { string s; };
 static u64 bits(double d) { u64 u; memcpy(&u, &d, 8); return u; } static double dbl(u64 u) { double d; memcpy(&d, &u, 8); return d; }
 static float fl(u32 u) { float f; memcpy(&f, &u, 4); return f; } static u32 fb(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
-static mutex s_readMu; static map<u32, u32> s_read;  // words the game reads where we keep the address of our code: they must stay as they are
+static mutex s_readMu; static map<u32, u32> s_hard; static map<u32, u32> s_read;  // words the game reads where we keep the address of our code: they must stay as they are
 struct Mem {
     const Lift& L; u64 seed; unordered_map<u32, uint8_t> w; Mem(const Lift& l, u64 s) : L(l), seed(s) {}
     uint8_t b(u32 a) {
@@ -72,7 +72,7 @@ struct Run {
     u32 guest(u32 pc) {
         u32 w = game::be32(&L.mem[pc - game::MEM1]); D i(w); Cpu& c = g; auto R = [&](int r) { return u32(c.r[r]); }; u32 next = pc + 4;
         auto rec = [&](u32 v) { if (i.rc) Both::cr(c, 0, int(v) < 0 ? 8 : v ? 4 : 2); };
-        auto ea = [&](u32 a) { if (!okaddr(a) || (a + 8 > ctx::AT && a < ctx::AT + ctx::SIZE) || (a >> 20) == 0x910) throw Out(); return a; };
+        auto ea = [&](u32 a) { if ((a >> 25 == 0xCC000000u >> 25 && a >> 8 != 0xCC0080) || (a >= 0xC0000000u && a < 0xC1800000u) || (a >= 0xD0000000u && a < 0xD4000000u) || a >> 16 == 0xE000) { if (!L.hardware.count(pc)) { lock_guard<mutex> l(s_readMu); s_hard.insert({pc, a}); } throw Out(); } if (!okaddr(a) || (a + 8 > ctx::AT && a < ctx::AT + ctx::SIZE) || (a >> 20) == 0x910) throw Out(); return a; };
         auto load = [&](int op, int d, u32 a) { ea(a); if (L.at(a & ~3u) >= 0 && L.entries.count(a & ~3u)) { lock_guard<mutex> l(s_readMu); s_read.insert({a & ~3u, pc}); } switch (op & ~1) { case 32: c.r[d] = gm.get(a, 4); break; case 34: c.r[d] = gm.get(a, 1); break; case 40: c.r[d] = gm.get(a, 2); break; case 42: c.r[d] = u32(int(int16_t(gm.get(a, 2)))); break; case 48: c.f[d] = c.p[d] = nan1(fl(u32(gm.get(a, 4)))); break; case 50: c.f[d] = dbl(gm.get(a, 8)); break; } };
         auto put = [&](u32 a, int n, u64 v) { ea(a); if ((a >> 8) != 0xCC0080) { gm.put(a, n, v); } gw.push_back({a, n, v}); };
         auto store = [&](int op, int d, u32 a) { switch (op & ~1) { case 36: put(a, 4, R(d)); break; case 38: put(a, 1, R(d) & 255); break; case 44: put(a, 2, R(d) & 0xFFFF); break; case 52: put(a, 4, fb(float(c.f[d]))); break; case 54: put(a, 8, bits(c.f[d])); break; } };
@@ -193,7 +193,7 @@ struct Run {
                 }
                 // our link register holds our own addresses
                 for (size_t z = 0; z < gw.size() || z < hw.size(); z++) { if (z >= gw.size() || z >= hw.size()) throw Bad{"number of writes"}; Wr a = gw[z], b = hw[z]; if (a.a >> 8 == 0xCC0080) a.a = 0xCC008000u; if (a.v != b.v && a.n == 4) { int t = L.at(u32(a.v)); if (t >= 0 && HB + L.ins[t].host == b.v) b.v = a.v; else if (a.v == 0x80000100u && b.v == 0xF000) b.v = a.v; } if (!(a == b)) { char t[120]; snprintf(t, 120, "write %08X/%d=%llx, ours %08X/%d=%llx", a.a, a.n, (unsigned long long)a.v, b.a, b.n, (unsigned long long)b.v); throw Bad{t}; } } gw.clear(); hw.clear();
-                for (int r = 0; r < 32; r++) if (r != 2 && u32(g.r[r]) != u32(h.r[r])) { int t = L.at(u32(g.r[r])); if ((t >= 0 && HB + L.ins[t].host == u32(h.r[r])) || (u32(g.r[r]) == 0x80000100u && u32(h.r[r]) == 0xF000)) continue; char x[90]; snprintf(x, 90, "r%d %08X, ours %016llx", r, u32(g.r[r]), (unsigned long long)h.r[r]); throw Bad{x}; }
+                for (int r = 0; r < 32; r++) if (r != 2 && u32(g.r[r]) != u32(h.r[r])) { if (u32(g.r[r]) >> 16 == 0xE000 && u32(h.r[r]) == (game::LOCKED_CACHE | u32(g.r[r]) & 0xFFFF)) continue; int t = L.at(u32(g.r[r])); if ((t >= 0 && HB + L.ins[t].host == u32(h.r[r])) || (u32(g.r[r]) == 0x80000100u && u32(h.r[r]) == 0xF000)) continue; char x[90]; snprintf(x, 90, "r%d %08X, ours %016llx", r, u32(g.r[r]), (unsigned long long)h.r[r]); throw Bad{x}; }
                 for (int r = 0; r < 32; r++) if (bits(g.f[r]) != bits(h.f[r])) { char x[90]; snprintf(x, 90, "f%d %g, ours %g", r, g.f[r], h.f[r]); throw Bad{x}; }
                 if (g.cr != h.cr) { char x[60]; snprintf(x, 60, "cr %08X, ours %08X", g.cr, h.cr); throw Bad{x}; } if (g.ca != h.ca) throw Bad{"carry"}; if (u32(g.ctr) == ~0u) throw Out(); if (u32(g.ctr) != u32(h.ctr) && L.at(u32(g.ctr)) < 0) throw Bad{"ctr"}; if (h.ctr >> 32) throw Bad{"ctr, top half"};
                 if (h.r[1] >> 32) throw Bad{"stack pointer"}; if (h.r[13] != game::SDA) throw Bad{"r13"};
@@ -214,6 +214,7 @@ int main(int c, char** v) {
     for (int t = 0; t < 8; t++) th.emplace_back([&] { for (;;) { size_t n = next++; if (n >= starts.size() * runs) return; u32 a = starts[n % starts.size()]; u64 seed = mix(n * 1000003 + 5); Run r(L, L.out, seed); string why; u32 where = 0; int k = r.go(a, seed, 400, why, where);
         if (k < 0) { fails++; lock_guard<mutex> g(mu); string key = why.substr(0, why.find(' ')); if (kinds[key]++ < 6) printf("from %08X at %08X (%08X): %s\n", a, where, game::be32(&L.mem[where - game::MEM1]), why.c_str()); } else total += k; } });
     for (auto& t : th) t.join();
+    for (auto& e : s_hard) printf("hardware not recognized: %08X (%08X) goes to %08X\n", e.first, game::be32(&L.mem[e.first - game::MEM1]), e.second);
     for (auto& e : s_read) printf("read as data, but a place: %08X (%08X) by %08X\n", e.first, game::be32(&L.mem[e.first - game::MEM1]), e.second);
     printf("%zu beginnings x %d, %lld instructions compared, %d runs differ\n", starts.size(), runs, total.load(), fails.load()); for (auto& e : kinds) printf("  %6d %s\n", e.second, e.first.c_str());
 }

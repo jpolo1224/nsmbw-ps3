@@ -14,12 +14,15 @@ void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
 namespace MemoryInline {
 constexpr bool IsMmioAddress(uint32_t a) { return a >= 0xCC000000u && a < 0xCE000000u; }
 constexpr bool IsGpuFifoAddress(uint32_t a) { return a >= 0xCC008000u && a < 0xCC008100u; }
+constexpr uint32_t LOCKED_CACHE = 0x98000000u;  // ps3/src/game_image.h: stands for the Wii's 0xE0000000
+constexpr bool InLockedCache(uint32_t a, size_t n) { return ((a & 0xFFFF0000u) == 0xE0000000u || (a & 0xFFFF0000u) == LOCKED_CACHE) && (a & 0xFFFFu) + n <= 0x4000u; }
 inline bool Mapped(uint32_t a, size_t n) {
+    if (InLockedCache(a, n)) return true;
     const uint32_t o = a & 0x1FFFFFFFu, top = a >> 29;
     if (top != 4 && top != 6) return false;
     return o < 0x10000000u ? o + n <= Memory::kMem1Size : o - 0x10000000u + n <= Memory::kMem2Size;
 }
-inline uint8_t* GetPointerFast(uint32_t a, size_t n) { return Mapped(a, n) ? reinterpret_cast<uint8_t*>(uintptr_t(a & ~0x40000000u)) : nullptr; }
+inline uint8_t* GetPointerFast(uint32_t a, size_t n) { return !Mapped(a, n) ? nullptr : reinterpret_cast<uint8_t*>(uintptr_t(InLockedCache(a, n) ? LOCKED_CACHE | (a & 0x3FFFu) : a & ~0x40000000u)); }
 inline bool TryGetPointerFast(uint32_t a, size_t n, uint8_t*& p) { return (p = GetPointerFast(a, n)) != nullptr; }
 inline bool TryGetWritablePointerFast(uint32_t a, size_t n, uint8_t*& p) { return TryGetPointerFast(a, n, p); }
 inline constexpr uint32_t kPageShift = 20, kPageSize = 1u << kPageShift, kPageCount = 1u << (32 - kPageShift), kMaxFastScalarSize = 8;

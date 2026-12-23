@@ -44,8 +44,8 @@ static u32 fmr(int d, int b) { return Xf(63, d, 0, b, 72); }
 static u32 Af(int op, int d, int a, int b, int c, int x) { return u32(op) << 26 | d << 21 | a << 16 | b << 11 | c << 6 | x << 1; }
 
 // clean: fine as an address, if it is one at all (li and lha may leave a small negative number); strict: the top half is clear for sure
-struct State { u32 clean, strict; u32 known; u32 val[32]; };
-static bool same(const State& a, const State& b) { if (a.clean != b.clean || a.strict != b.strict || a.known != b.known) return false; for (int i = 0; i < 32; i++) if (a.known >> i & 1 && a.val[i] != b.val[i]) return false; return true; }
+struct State { u32 clean, strict; u32 known; u32 near; u32 val[32]; };  // near: may be a hardware address with something added
+static bool same(const State& a, const State& b) { if (a.clean != b.clean || a.strict != b.strict || a.known != b.known || a.near != b.near) return false; for (int i = 0; i < 32; i++) if (a.known >> i & 1 && a.val[i] != b.val[i]) return false; return true; }
 static const u32 KEEP = 0xFFFFC000u | 1u << 1 | 1u << 13;
 
 // which second halves an instruction reads
@@ -134,7 +134,7 @@ void Lift::run() {
     auto step = [&](State& s, int k) {
         cur = k; const u32 w = ins[k].w, pc = ins[k].at; D i(w);
         auto isclean = [&](int r) { return s.clean >> r & 1; };
-        auto set = [&](int r, bool c, bool sure = false) { s.known &= ~(1u << r); s.clean = (s.clean & ~(1u << r)) | u32(c) << r; s.strict = (s.strict & ~(1u << r)) | u32(sure) << r; if (r == 1 && !c) { E(clr(1, 1)); s.clean |= 2; } };
+        auto set = [&](int r, bool c, bool sure = false) { s.known &= ~(1u << r); s.near &= ~(1u << r); s.clean = (s.clean & ~(1u << r)) | u32(c) << r; s.strict = (s.strict & ~(1u << r)) | u32(sure) << r; if (r == 1 && !c) { E(clr(1, 1)); s.clean |= 2; } };
         auto sure = [&](int r) { return s.strict >> r & 1; };
         auto setv = [&](int r, u32 v, bool c) { set(r, c); s.known |= 1u << r; s.val[r] = v; };
         auto need = [&](int r) { if (!isclean(r)) { E(clr(r, r)); note("address cleared"); s.clean |= 1u << r; s.strict |= 1u << r; } };
@@ -152,7 +152,15 @@ void Lift::run() {
         };
         auto single = [&](int d) { if (live[k] >> d & 1) { E(stfd(d, ctx::PS1 + 8 * d)); note("second half filled"); } };
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
-        auto hw = [&](unsigned a, int d) { if (a && s.known >> a & 1 && ((s.val[a] + d) >> 25) == (0xCC000000u >> 25) && !fifo(a, d)) bad("hardware register"); };
+        // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
+        auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
+        // a calculation with a hardware address in it
+        int sum_to = -1;
+        if (i.op == 14 && i.a && close(i.a)) sum_to = i.d; else if (i.op == 15 && i.a && (close(i.a) || (!(s.known >> i.a & 1) && (w & 0xFFFF) >= 0xCC00 && (w & 0xFFFF) < 0xCE00))) sum_to = i.d;
+        else if ((i.op == 24 && close(i.d)) || (i.op == 31 && i.x == 444 && (close(i.d) || close(i.b)))) sum_to = i.a; else if (i.op == 31 && (i.x & 511) == 266 && (close(i.a) || close(i.b))) sum_to = i.d;
+        struct After { State& s; int& r; ~After() { if (r >= 0 && r != 1 && r != 2 && r != 13 && !(s.known >> r & 1)) s.near |= 1u << r; } } after{s, sum_to};
+        auto hw = [&](unsigned a, int d) { if (a && s.near >> a & 1) return true; if (!a || !(s.known >> a & 1) || fifo(a, d)) return false; u32 e = s.val[a] + d; return e >> 25 == 0xCC000000u >> 25 || (e >= 0xC0000000u && e < 0xC1800000u) || (e >= 0xD0000000u && e < 0xD4000000u); };
+        auto hwtrap = [&](unsigned a) { if (a != 1 && a != 2 && a != 13) need(a); if (emit) hardware.insert(pc); trap("hardware register"); };
         auto lt = [&](int r, int x, int rc) { (void)x; if (rc) E(extsw(2, r, 1)); };
 
         if (emit) { auto h = hle.find(pc); if (h != hle.end()) { E(Df(32, 2, 13, ctx::HLE)); E(mts(2, 9)); E(Df(14, 2, 0, h->second)); E(0x4E800420); note("our function"); } }
@@ -173,6 +181,7 @@ void Lift::run() {
         case 15:
             if (i.d == 2 || i.d == 13) { note("base register kept"); break; }
             uses2(i.a);
+            if (!i.a && u32(i.imm) << 16 == game::WII_LOCKED_CACHE) { bool uses = false; for (auto& u : game::LOCKED_CACHE_USERS) uses |= pc >= u.from && pc < u.to; if (uses) { E(Df(15, i.d, 0, int(game::LOCKED_CACHE >> 16) - 0x10000)); setv(i.d, game::LOCKED_CACHE, false); note("locked cache"); break; } }
             if (!i.a) { E(w); setv(i.d, u32(i.imm) << 16, i.imm >= 0); }
             else { bool kn = s.known >> i.a & 1; u32 v = s.val[i.a] + (u32(i.imm) << 16); E(w); if (kn) setv(i.d, v, false); else set(i.d, false); }
             break;
@@ -197,13 +206,14 @@ void Lift::run() {
         case 28: E(w); set(i.a, true, true); break;
         case 29: E(w); set(i.a, true, true); if (w & 0x8000) E(extsw(2, i.a, 1)); break;
         case 32: case 33: case 34: case 35: case 40: case 41: case 42: case 43: case 48: case 49: case 50: case 51: {
-            hw(i.a, i.imm); bool up = i.op & 1, fl = i.op >= 48; int d = i.imm; bool skip = !fl && (i.d == 2 || i.d == 13); if (skip) { note("base register kept"); break; }
+            if (hw(i.a, i.imm)) { hwtrap(i.a); if (i.op & 1) { set(i.a, true, true); sum_to = i.a; } if (i.op < 48) set(i.d, true, true); break; }
+            bool up = i.op & 1, fl = i.op >= 48; int d = i.imm; bool skip = !fl && (i.d == 2 || i.d == 13); if (skip) { note("base register kept"); break; }
             int b = base(i.a, d); E(Df(i.op, i.d, b, d)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } }
             if (!fl) set(i.d, true, i.op < 42); else if (i.op < 50) single(i.d); break; }
         case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: {
             int d = i.imm; bool up = i.op & 1;
             if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : i.op == 54 ? 8 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); E(Df(32, 2, 13, ctx::FIFO)); E(Df(i.op, i.d, 2, 0)); E(Df(14, 2, 2, n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
-            hw(i.a, d);
+            if (hw(i.a, d)) { hwtrap(i.a); if (up) { set(i.a, true, true); sum_to = i.a; } break; }
             if (i.op < 48 && i.d == 2) { if (i.a == 2 || up) bad("r2 stored"); int b = base(i.a, d); uses2(2); E(Df(i.op, 2, b, d)); break; }
             int b = base(i.a, d); E(Df(i.op, i.d, b, d)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } } break; }
         case 46: { int d = i.imm, b = base(i.a, d); E(Df(46, i.d, b, d)); for (int r = i.d; r < 32; r++) set(r, true, true); break; }
@@ -211,11 +221,11 @@ void Lift::run() {
         case 56: case 57: case 60: case 61: {
             int d = int(w << 20) >> 20, g = w >> 12 & 7, one = w >> 15 & 1; bool up = i.op & 1, ldq = i.op < 60;
             if (save[k]) { E(ldq ? Df(58, 2, 1, d) : ld(2, ctx::PS1 + 8 * i.d)); E(ldq ? st(2, ctx::PS1 + 8 * i.d) : Df(62, 2, 1, d)); note("whole float kept"); break; }
-            if (g) { if (!ldq && fifo(i.a, d)) bad("packed store to the fifo"); hw(i.a, d); if (i.a != 1 && i.a != 2 && i.a != 13) need(i.a); trap(ldq ? "packed load" : "packed store"); if (up) set(i.a, true); break; }
+            if (g) { if (!ldq && fifo(i.a, d)) bad("packed store to the fifo"); if (hw(i.a, d)) bad("pair to the hardware"); if (i.a != 1 && i.a != 2 && i.a != 13) need(i.a); trap(ldq ? "packed load" : "packed store"); if (up) set(i.a, true); break; }
             if (!ldq && fifo(i.a, d)) {
                 E(Df(32, 2, 13, ctx::FIFO)); E(Df(52, i.d, 2, 0)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, 2, 4)); E(lfd(i.d, ctx::SPILL)); }
                 E(Df(14, 2, 2, one ? 4 : 8)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
-            hw(i.a, d); int b = base(i.a, d);
+            if (hw(i.a, d)) bad("pair to the hardware"); int b = base(i.a, d);
             if (ldq) { if (one) { E(Df(48, i.d, 13, ctx::ONE)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } else { E(Df(48, i.d, b, d + 4)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } E(Df(48, i.d, b, d)); }
             else { E(Df(52, i.d, b, d)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, b, d + 4)); E(lfd(i.d, ctx::SPILL)); } }
             if (up) { E(Df(14, i.a, i.a, d)); s.known &= ~(1u << i.a); }
@@ -267,6 +277,7 @@ void Lift::run() {
                 case 535: plain = 48; ldx = true; break; case 567: plain = 48; ldx = up = true; break; case 599: plain = 50; ldx = true; break; case 631: plain = 50; ldx = up = true; break;
                 case 663: plain = 52; break; case 695: plain = 52; up = true; break; case 727: plain = 54; break; case 759: plain = 54; up = true; break; }
             auto sum = [&] { if (i.a == 2 || i.b == 2) { uses2(2); if (i.a == i.b) bad("r2 twice"); } if (!i.a) E(clr(2, i.b)); else { E(Xf(31, 2, i.a, i.b, 266)); E(clr(2, 2)); } note("address of two registers"); };
+            if (plain >= 0 && ((i.a && close(i.a)) || close(i.b))) { if (emit) hardware.insert(pc); trap("hardware register"); if (up) set(i.a, true, true); if (ldx && plain < 48) set(i.d, true, true); break; }
             if (plain >= 0) { sum(); if (plain < 48 && i.d == 2) bad("r2 stored"); E(Df(plain, i.d, 2, 0)); if (up) { E(mr(i.a, 2)); set(i.a, true, true); } if (ldx && plain < 48) set(i.d, true, plain < 42); if (ldx && plain == 48) single(i.d); break; }
             switch (i.x) {
             case 534: case 790: sum(); E(Xf(31, i.d, 0, 2, i.x)); set(i.d, true); break;
@@ -326,7 +337,7 @@ void Lift::run() {
     auto merge = [&](int k, const State& s) {
         if (entry[k]) return;
         if (!seen[k]) { st0[k] = s; seen[k] = 1; work.push_back(k); return; }
-        State m = st0[k]; m.clean &= s.clean; m.strict &= s.strict; u32 kn = m.known & s.known; for (int r = 0; r < 32; r++) if (kn >> r & 1 && m.val[r] != s.val[r]) kn &= ~(1u << r); m.known = kn;
+        State m = st0[k]; m.near |= s.near; m.clean &= s.clean; m.strict &= s.strict; u32 kn = m.known & s.known; for (int r = 0; r < 32; r++) if (kn >> r & 1 && m.val[r] != s.val[r]) kn &= ~(1u << r); m.known = kn;
         if (!same(m, st0[k])) { st0[k] = m; work.push_back(k); }
     };
     while (!work.empty()) {
@@ -335,7 +346,7 @@ void Lift::run() {
             D i(ins[k].w); u32 w = ins[k].w; step(s, k);
             bool call = (i.op == 16 || i.op == 18 || (i.op == 19 && (i.x == 16 || i.x == 528))) && w & 1;
             bool stop = (i.op == 18 && !(w & 1)) || (i.op == 19 && (i.x == 16 || i.x == 528 || i.x == 50) && !(w & 1) && (i.d & 20) == 20);
-            if (call) { s.clean &= KEEP; s.strict &= KEEP; s.known &= KEEP; } else if (target[k] >= 0) merge(target[k], s);
+            if (call) { s.clean &= KEEP; s.strict &= KEEP; s.known &= KEEP; s.near &= KEEP; } else if (target[k] >= 0) merge(target[k], s);
             if (stop || k + 1 >= N || ins[k + 1].at != ins[k].at + 4) break;
             k++; if (ins[k].leader) { merge(k, s); break; }
         }
@@ -345,7 +356,7 @@ void Lift::run() {
     for (int k = 0; k < N; k++) {
         if (ins[k].leader) s = seen[k] ? st0[k] : none;
         buf.clear(); step(s, k); D i(ins[k].w);
-        if ((i.op == 16 || i.op == 18 || (i.op == 19 && (i.x == 16 || i.x == 528))) && ins[k].w & 1) { s.clean &= KEEP; s.strict &= KEEP; s.known &= KEEP; }
+        if ((i.op == 16 || i.op == 18 || (i.op == 19 && (i.x == 16 || i.x == 528))) && ins[k].w & 1) { s.clean &= KEEP; s.strict &= KEEP; s.known &= KEEP; s.near &= KEEP; }
         ins[k].first = u32(ops.size()); ins[k].n = uint16_t(buf.size()); ops.insert(ops.end(), buf.begin(), buf.end());
     }
     // ---- places; a conditional branch reaches 32 KB, the ones that no longer do become two
