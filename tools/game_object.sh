@@ -14,6 +14,11 @@ ps3_game_code:
     .globl ps3_game_tables
 ps3_game_tables:
     .incbin "$O/tables.bin"
+    .section ".data.game","aw"
+    .align 3
+    .globl ps3_game_calls
+ps3_game_calls:                      /* filled by tools/finish.py */
+    .space $(python3 -I -c "import struct,sys; print(8*struct.unpack('>3I',open(sys.argv[1],'rb').read(12))[2]+8)" "$O/tables.bin")
 S
 "$R"/tools-local/ppu/bin/powerpc64-ps3-elf-as -mcell -a64 -o "$O/game.o" "$O/game.s"
 "$R"/tools-local/ppu/bin/powerpc64-ps3-elf-size "$O/game.o"

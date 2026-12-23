@@ -219,14 +219,25 @@ uint64_t Memory::RegisterDeferredRead(uint32_t, size_t, DeferredReadCallback f, 
 void Memory::ClearDeferredReads() {}
 void Memory::RefreshWritableFastPathsForExecutableRanges() {}
 
-// ---- how the port reports that it cannot go on
+// ---- how the port reports that it cannot go on, and small instructions its functions ask for
 bool g_suppressSehReporting = false;
-void ShowRuntimeFatalPopup(std::string_view a, std::string_view b) noexcept { ps3_log("[ps3] %.*s: %.*s\n", int(a.size()), a.data(), int(b.size()), b.data()); }
-extern "C" void DumpHostStackTraceForRuntimeHelper() {}
 void WriteFatalLog(std::string_view a) { ps3_log("[ps3] %.*s\n", int(a.size()), a.data()); }
-void SetRuntimeExitCode(int) {}
-namespace RuntimeCrash {
-void WriteCrashArtifacts(std::string_view a, std::string_view b, const uint32_t*) noexcept { ShowRuntimeFatalPopup(a, b); }
-[[noreturn]] void FatalMissingGuestTarget(uint32_t t, CpuContext* c) noexcept { ps3_fatal("the game jumped to %08x, which has no code (from %08x)", t, c ? c->lr : 0); }
+namespace RecompMod { void RunMemoryInitializers() {} void RunPostRelInitializers() {} }
+void Memory::Reset() {}
+extern "C" {
+void ps3_missing(const char* name) {  // stands in for what has no PS3 version yet (tools/link.sh)
+    static const char* seen[1024]; static unsigned n;
+    for (unsigned i = 0; i < n; i++) if (seen[i] == name) return;
+    if (n < 1024) seen[n++] = name;
+    ps3_log("[missing] %s\n", name);
+}
+// The Wii's clock runs at 60.75 MHz, the PS3's at 79.8
+static uint64_t wiiTicks() {
+    uint64_t t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu));
+    return t / 79800000u * 60750000u + t % 79800000u * 60750000u / 79800000u;
+}
+uint32_t PPC_Mftb() { return uint32_t(wiiTicks()); }
+uint32_t PPC_Mftbu() { return uint32_t(wiiTicks() >> 32); }
+uint32_t PPC_Cntlzw(uint32_t v) { return v ? uint32_t(__builtin_clz(v)) : 32; }
 }
 void SystemBridge::DumpCpuState(const CpuContext* c) { if (c) for (int i = 0; i < 32; i += 4) ps3_log("r%-2d %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1], c->gpr[i + 2], c->gpr[i + 3]); }
