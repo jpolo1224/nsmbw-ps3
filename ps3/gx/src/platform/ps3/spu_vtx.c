@@ -105,11 +105,37 @@ static u64 timebase(void)
     do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu));
     return t;
 }
+/* A signal can get lost, and each sleep is only signalled once: whoever still
+ * owes a job after a millisecond is called again. One call too many only makes
+ * an SPU look at the ring once more. */
+static u64 s_called;
+static void spu_call_again(void)
+{
+    static u32 said;
+    const u32 h = *ring_word(SPU_OFF_HEAD);
+    u32 i;
+    for (i = 0; i < s_nspu; i++) {
+        const u32 d = *(volatile u32 *)(s_ring + SPU_OFF_DONE + i * SPU_LINE);
+        const u32 n = *(volatile u32 *)(s_ring + SPU_OFF_SLEEP + i * SPU_LINE);
+        s32 rc;
+        if ((s32)(d - h) >= 0) continue;
+        rc = sysSpuThreadWriteSignal(s_thread[i], 0, 1);
+        if (said < 24u) {
+            said++;
+            LOG_WARN(LOG_CORE, "spu_vtx: called SPU %u again (head %u, its next %u, sleep %u, signalled %u, rc %x)",
+                     (unsigned)i, (unsigned)h, (unsigned)d, (unsigned)n, (unsigned)s_woken[i], (unsigned)rc);
+        }
+    }
+}
 static int wait_turn(u32 *spins, u64 *from)
 {
     if (++*spins < 2000u) return 1;
-    if (!*from) *from = timebase();
-    else if (timebase() - *from > 79800000ull * 10u) return 0;
+    if (!*from) { *from = timebase(); s_called = *from; }
+    else {
+        const u64 now = timebase();
+        if (now - *from > 79800000ull * 10u) return 0;
+        if (now - s_called > 79800ull) { s_called = now; spu_call_again(); }
+    }
     sysThreadYield();
     return 1;
 }
