@@ -28,3 +28,5 @@ struct ConsoleRandom : CryptoPP::RandomNumberGenerator {
 };
 """),
     ("thread_local CryptoPP::AutoSeededRandomPool random;", "ConsoleRandom random;"))
+# The memory a Wii has. The PC port gives the game 128 MB of the second kind
+patch("runtime/include/memory.h", "memory.h", ("kMem2Size = 128u * 1024u * 1024u;", "kMem2Size = 64u * 1024u * 1024u;"))

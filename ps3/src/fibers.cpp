@@ -16,7 +16,7 @@ constexpr unsigned FRAME = 0x1C0;                                        // glue
 struct Fiber {
     uint64_t sp = 0;
     uint32_t hostSp = 0;      // where our stack goes on when the game calls us
-    uint32_t second[32] = {}; // second halves of the float registers
+    uint64_t second[32] = {}; // second halves of the float registers, kept as doubles
     void* stack = nullptr;
     void (*entry)() = nullptr;
 };

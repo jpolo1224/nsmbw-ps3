@@ -18,6 +18,9 @@ int main(int c, char** v) {
     for (auto& x : l.traps) { t.push_back(x.at); t.push_back(x.w); }
     uint32_t n = 0; for (auto& i : l.ins) if (l.entries.count(i.at)) { t.push_back(i.at); t.push_back(i.host); n++; }
     t[2] = n;
+    // last: the special registers' places in the shared block, by slot
+    std::vector<uint32_t> slots(l.spr.size()); for (auto& e : l.spr) slots[e.second] = uint32_t(e.first);
+    t.push_back(uint32_t(slots.size())); t.insert(t.end(), slots.begin(), slots.end());
     f = fopen((std::string(v[2]) + "/tables.bin").c_str(), "wb"); for (uint32_t w : t) { uint8_t b[4]; game::put32(b, w); fwrite(b, 1, 4, f); } fclose(f);
     printf("tables: %zu replaced functions, %u places\n", hle.size(), n);
 }

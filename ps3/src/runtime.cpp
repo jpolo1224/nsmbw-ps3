@@ -1,0 +1,230 @@
+// What stands between the game's code and the port's functions on the PS3: the game's memory, the
+// table of places its code can jump to, and the calls and instructions that end up with us.
+#include "abi_bridge.h"
+#include "game_image.h"
+#include "ps3_runtime.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstring>
+#include <sys/lv2_syscall.h>
+
+extern "C" {
+extern const uint8_t ps3_game_code[];
+extern const uint32_t ps3_game_tables[];
+void ps3_hle_entry(); void ps3_trap_entry();
+uint64_t ps3_r2(); uint64_t ps3_r13();
+}
+
+NativeFunction* g_nativeFunctions = nullptr;
+namespace {
+CpuContext s_cpu{};
+constexpr uint32_t CTX = 0x8042FD00u;  // tools/lift/lift.h
+constexpr uint32_t PS1 = CTX, HLE = CTX + 0x128, TRAP = CTX + 0x12C, FIFO = CTX + 0x130, MSR = CTX + 0x134, ONE = CTX + 0x138, HOST_SP = CTX + 0x13C, HOST_TOC = CTX + 0x140, HOST_TLS = CTX + 0x144, SPR = CTX + 0x200;
+template <typename T> T& at(uint32_t a) { return *reinterpret_cast<T*>(uintptr_t(a)); }
+constexpr uint32_t FIFO_SIZE = 1u << 20;
+alignas(128) uint8_t s_fifo[FIFO_SIZE];
+uint32_t s_fifoPeak = 0;
+
+struct Tables { uint32_t hles, traps, places, slots; const uint32_t *hle, *trap, *place, *slot; } T;
+std::vector<void (*)(CpuContext*)> s_hle;
+std::vector<const char*> s_hleName;
+uint32_t s_gqr[8];  // addresses of the quantization registers in the shared block
+
+uint32_t entry(void (*f)()) { return uint32_t(**reinterpret_cast<uint64_t**>(&f)); }
+void readTables() {
+    const uint32_t* t = ps3_game_tables;
+    T.hles = t[0]; T.traps = t[1]; T.places = t[2];
+    T.hle = t + 3; T.trap = T.hle + T.hles; T.place = T.trap + 2 * T.traps;
+    T.slots = T.place[2 * T.places]; T.slot = T.place + 2 * T.places + 1;
+}
+}
+
+void ps3_log(const char* f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fflush(stderr); }
+[[noreturn]] void ps3_fatal(const char* f, ...) {
+    va_list a; va_start(a, f); fputs("[ps3] STOPPED: ", stderr); vfprintf(stderr, f, a); fputc('\n', stderr); va_end(a);
+    fflush(stderr); _exit(1);
+}
+
+// ---- memory: MEM1 at 0x80000000 and MEM2 at 0x90000000, where the game's code expects them
+bool ps3_map_memory() {
+    auto share = [](uint32_t where, uint32_t size) {
+        uint32_t id = 0;
+        { lv2syscall4(332, 0xFFFF000000000000ull, size, 0x400, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
+        { lv2syscall3(334, where, id, 0x40000); if (int32_t(p1)) { ps3_log("[ps3] cannot map %08x: %x\n", where, uint32_t(p1)); return false; } }
+        std::memset(reinterpret_cast<void*>(uintptr_t(where)), 0, size);
+        return true;
+    };
+    uint32_t got = 0;
+    // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
+    { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size);
+}
+
+// The word at every place the game's code can jump to holds where that code went.
+void ps3_fill_places(uint32_t from, uint32_t to) {
+    const uint32_t code = uint32_t(uintptr_t(ps3_game_code));
+    for (uint32_t i = 0; i < T.places; i++) { uint32_t a = T.place[2 * i]; if (a >= from && a < to) at<uint32_t>(a) = code + T.place[2 * i + 1]; }
+}
+
+void ps3_start_runtime() {
+    readTables();
+    std::vector<std::pair<uint32_t, NativeFunction*>> own;
+    for (NativeFunction* f = g_nativeFunctions; f; f = f->next) own.push_back({f->address, f});
+    std::stable_sort(own.begin(), own.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    s_hle.resize(T.hles); s_hleName.resize(T.hles);
+    uint32_t lost = 0, twice = 0;
+    for (size_t i = 1; i < own.size(); i++) twice += own[i].first == own[i - 1].first;
+    for (uint32_t i = 0; i < T.hles; i++) {
+        auto f = std::lower_bound(own.begin(), own.end(), T.hle[i], [](auto& a, uint32_t v) { return a.first < v; });
+        if (f == own.end() || f->first != T.hle[i]) { lost++; continue; }
+        s_hle[i] = f->second->invoke; s_hleName[i] = f->second->name;
+    }
+    for (uint32_t& g : s_gqr) g = 0;
+    for (uint32_t i = 0; i < T.slots; i++) if (T.slot[i] >= 912 && T.slot[i] < 920) s_gqr[T.slot[i] - 912] = SPR + 4 * i;
+    ps3_log("[ps3] %u of our functions (%u registered, %u twice, %u without one), %u instructions to stand in for, %u places\n", T.hles, uint32_t(own.size()), twice, lost, T.traps, T.places);
+}
+
+// After the game's files are in memory: the block its code shares with us.
+void ps3_start_shared_block() {
+    std::memset(reinterpret_cast<void*>(uintptr_t(CTX)), 0, 0xD00);
+    at<uint32_t>(HLE) = entry(ps3_hle_entry); at<uint32_t>(TRAP) = entry(ps3_trap_entry);
+    at<uint32_t>(FIFO) = uint32_t(uintptr_t(s_fifo)); at<float>(ONE) = 1.0f; at<uint32_t>(MSR) = 0x8000u | 0x2000u | 0x30u;
+    at<uint32_t>(HOST_TOC) = uint32_t(ps3_r2()); at<uint32_t>(HOST_TLS) = uint32_t(ps3_r13());
+}
+
+// ---- the graphics FIFO: the game's code writes to s_fifo, which we hand on before anything of ours runs
+static void drainFifo() {
+    const uint32_t base = uint32_t(uintptr_t(s_fifo)), n = at<uint32_t>(FIFO) - base;
+    if (!n) return;
+    if (n > FIFO_SIZE) ps3_fatal("the game wrote %u bytes of graphics at once", n);
+    if (n > s_fifoPeak) s_fifoPeak = n;
+    at<uint32_t>(FIFO) = base;
+    GX_HLE_FIFO_WriteBurst(s_fifo, n);
+}
+
+// ---- the game calls one of our functions
+static uint32_t s_seen[4096 / 32];
+extern "C" void ps3_hle_dispatch(uint32_t i, CpuContext* ctx) {
+    drainFifo();
+    if (i >= T.hles || !s_hle[i]) ps3_fatal("the game called %08x, which has no function here", i < T.hles ? T.hle[i] : i);
+    if (i < 4096 && !(s_seen[i / 32] >> (i % 32) & 1)) { s_seen[i / 32] |= 1u << (i % 32); ps3_log("[call] %08x %s (from %08x)\n", T.hle[i], s_hleName[i], ctx->lr); }
+    CpuContextScope scope(ctx);
+    s_hle[i](ctx);
+}
+
+// ---- the game reaches an instruction the PS3 does not have
+static float unpack(uint32_t a, unsigned type, int scale) {
+    float v;
+    switch (type) {
+        case 4: v = at<uint8_t>(a); break;
+        case 5: v = at<uint16_t>(a); break;
+        case 6: v = at<int8_t>(a); break;
+        case 7: v = at<int16_t>(a); break;
+        default: return at<float>(a);
+    }
+    return std::ldexp(v, -scale);
+}
+static void pack(uint32_t a, double v, unsigned type, int scale) {
+    if (type < 4) { at<float>(a) = float(v); return; }
+    v = std::ldexp(v, scale);
+    const double lo = type == 6 ? -128 : type == 7 ? -32768 : 0, hi = type == 4 ? 255 : type == 5 ? 65535 : type == 6 ? 127 : 32767;
+    const int n = v != v ? int(hi) : int(v < lo ? lo : v > hi ? hi : v);
+    if (type & 1) at<uint16_t>(a) = uint16_t(n); else at<uint8_t>(a) = uint8_t(n);
+}
+static void paired(CpuContext* c, uint32_t a, unsigned reg, unsigned g, bool one, bool load) {
+    const uint32_t q = s_gqr[g] ? at<uint32_t>(s_gqr[g]) : 0;
+    const unsigned type = load ? q >> 16 & 7 : q & 7, step = type < 4 ? 4 : type & 1 ? 2 : 1;
+    const int scale = int32_t((load ? q >> 24 : q >> 8) << 26) >> 26;
+    double& second = at<double>(PS1 + 8 * reg);
+    if (load) { c->fpr[reg].d = unpack(a, type, scale); second = one ? 1.0 : unpack(a + step, type, scale); }
+    else { pack(a, c->fpr[reg].d, type, scale); if (!one) pack(a + step, second, type, scale); }
+}
+extern "C" void ps3_trap_dispatch(uint32_t i, CpuContext* c) {
+    if (i >= T.traps) ps3_fatal("unknown instruction number %u", i);
+    const uint32_t pc = T.trap[2 * i], w = T.trap[2 * i + 1];
+    const unsigned op = w >> 26, d = w >> 21 & 31, a = w >> 16 & 31, b = w >> 11 & 31, x = w >> 1 & 0x3FF;
+    const uint32_t ra = a == 2 ? game::SDA2 : c->gpr[a], rb = b == 2 ? game::SDA2 : c->gpr[b];
+    if (op == 56 || op == 57 || op == 60 || op == 61) {
+        const uint32_t e = (a ? ra : 0) + (int32_t(w << 20) >> 20);
+        paired(c, e, d, w >> 12 & 7, w >> 15 & 1, op < 60);
+        if (op & 1) c->gpr[a] = e;
+        return;
+    }
+    if (op == 4 && x != 1014) {
+        const unsigned x6 = x & 63;
+        if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) {
+            const uint32_t e = (a ? ra : 0) + rb;
+            paired(c, e, d, w >> 7 & 7, w >> 10 & 1, !(x6 & 1));
+            if (x6 >= 38) c->gpr[a] = e;
+            return;
+        }
+    }
+    if (op == 31 && x == 1014) { std::memset(reinterpret_cast<void*>(uintptr_t(((a ? ra : 0) + rb) & ~31u)), 0, 32); return; }
+    if (op == 31 && (x == 210 || x == 242)) return;                // segment registers: nothing here uses them
+    if (op == 31 && (x == 595 || x == 659)) { c->gpr[d] = 0; return; }
+    ps3_fatal("instruction %08x at %08x (called from %08x)", w, pc, c->lr);
+}
+
+// ---- what the port asks of its memory and of its table of functions
+CpuContext& GetPersistentCpuContext() { return s_cpu; }
+void InitializePersistentCpuContext() { if (!s_cpu.gpr[2]) s_cpu.gpr[2] = game::SDA2; if (!s_cpu.gpr[13]) s_cpu.gpr[13] = game::SDA; }
+const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint32_t a) {
+    uint32_t lo = 0, hi = T.places;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; if (T.place[2 * m] < a) lo = m + 1; else hi = m; }
+    if (lo == T.places || T.place[2 * lo] != a) return nullptr;
+    static TranslatedFunctionInfo ring[16]; static unsigned n;  // looked at at once, never kept
+    TranslatedFunctionInfo& r = ring[n++ % 16];
+    r = {}; r.address = a;
+    return &r;
+}
+
+namespace MemoryInline {
+uint32_t HardwareRead(uint32_t a, uint32_t) {
+    static uint32_t last; if (a != last) { last = a; ps3_log("[hardware] read %08x\n", a); }
+    return 0;
+}
+void HardwareWrite(uint32_t a, uint32_t v, uint32_t size) {
+    if (IsGpuFifoAddress(a)) { if (size == 4) GX_HLE_FIFO_Write32(v); else if (size == 2) GX_HLE_FIFO_Write16(uint16_t(v)); else GX_HLE_FIFO_Write8(uint8_t(v)); return; }
+    static uint32_t last; if (a != last) { last = a; ps3_log("[hardware] write %08x = %x\n", a, v); }
+}
+}
+// The port's functions also use physical (0x0...) and uncached (0xC...) addresses.
+static uint8_t* host(uint32_t a, size_t n) {
+    if (a >> 29 == 0) a |= 0x80000000u;
+    uint8_t* p = MemoryInline::GetPointerFast(a, n);
+    if (!p) ps3_fatal("bad address %08x (%u bytes) in one of our functions", a, unsigned(n));
+    return p;
+}
+template <typename V> static V rd(uint32_t a) { if (MemoryInline::IsMmioAddress(a)) return V(MemoryInline::HardwareRead(a, sizeof(V))); return MemoryInline::Get<V>(host(a, sizeof(V))); }
+template <typename V> static void wr(uint32_t a, V v) { if (MemoryInline::IsMmioAddress(a)) { MemoryInline::HardwareWrite(a, uint32_t(v), sizeof(V)); return; } MemoryInline::Put<V>(host(a, sizeof(V)), v); }
+uint8_t Memory::Read8(uint32_t a) { return rd<uint8_t>(a); }
+uint16_t Memory::Read16(uint32_t a) { return rd<uint16_t>(a); }
+uint32_t Memory::Read32(uint32_t a) { return rd<uint32_t>(a); }
+uint64_t Memory::Read64(uint32_t a) { return MemoryInline::Get<uint64_t>(host(a, 8)); }
+float Memory::ReadFloat32(uint32_t a) { return MemoryInline::Get<float>(host(a, 4)); }
+double Memory::ReadFloat64(uint32_t a) { return MemoryInline::Get<double>(host(a, 8)); }
+void Memory::Write8(uint32_t a, uint8_t v) { wr(a, v); }
+void Memory::Write16(uint32_t a, uint16_t v) { wr(a, v); }
+void Memory::Write32(uint32_t a, uint32_t v) { wr(a, v); }
+void Memory::Write64(uint32_t a, uint64_t v) { MemoryInline::Put(host(a, 8), v); }
+void Memory::WriteFloat32(uint32_t a, double v) { if (MemoryInline::IsMmioAddress(a)) MemoryInline::HardwareWrite(a, MemoryInline::Bits(float(v)), 4); else MemoryInline::Put(host(a, 4), float(v)); }
+void Memory::WriteFloat64(uint32_t a, double v) { MemoryInline::Put(host(a, 8), v); }
+bool Memory::Contains(uint32_t a, size_t n) { if (a >> 29 == 0) a |= 0x80000000u; return MemoryInline::Mapped(a, n); }
+uint8_t* Memory::GetPointer(uint32_t a) { return Contains(a, 1) ? host(a, 1) : nullptr; }
+uint8_t* Memory::GetPointer(uint32_t a, size_t n) { return Contains(a, n) ? host(a, n) : nullptr; }
+uint64_t Memory::RegisterDeferredRead(uint32_t, size_t, DeferredReadCallback f, void* u) { if (f) f(u); return 0; }
+void Memory::ClearDeferredReads() {}
+void Memory::RefreshWritableFastPathsForExecutableRanges() {}
+
+// ---- how the port reports that it cannot go on
+bool g_suppressSehReporting = false;
+void ShowRuntimeFatalPopup(std::string_view a, std::string_view b) noexcept { ps3_log("[ps3] %.*s: %.*s\n", int(a.size()), a.data(), int(b.size()), b.data()); }
+extern "C" void DumpHostStackTraceForRuntimeHelper() {}
+void WriteFatalLog(std::string_view a) { ps3_log("[ps3] %.*s\n", int(a.size()), a.data()); }
+void SetRuntimeExitCode(int) {}
+namespace RuntimeCrash {
+void WriteCrashArtifacts(std::string_view a, std::string_view b, const uint32_t*) noexcept { ShowRuntimeFatalPopup(a, b); }
+[[noreturn]] void FatalMissingGuestTarget(uint32_t t, CpuContext* c) noexcept { ps3_fatal("the game jumped to %08x, which has no code (from %08x)", t, c ? c->lr : 0); }
+}
+void SystemBridge::DumpCpuState(const CpuContext* c) { if (c) for (int i = 0; i < 32; i += 4) ps3_log("r%-2d %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1], c->gpr[i + 2], c->gpr[i + 3]); }
