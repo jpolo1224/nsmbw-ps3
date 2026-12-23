@@ -13,7 +13,7 @@ export F="-std=gnu++20 -O2 -g1 -w -mcpu=cell -mminimal-toc -fno-strict-aliasing 
 { find "$P/runtime/src" "$P/projects/nsmbw/native" -name '*.cpp' | grep -vE '/product/|_diag\.cpp|/net/|riivolution|recomp_mod|crash|flat_memory|page_table|ppc_helpers|launcher|settings_overlay|wup028|wizard|fault|main\.cpp|host_cpu|runtime/src/(abi_bridge|memory|fpu_helpers|system_bridge|audio_backend)\.cpp'
   ls "$R"/ps3/src/*.cpp "$R"/ps3/src/*.S "$R"/ps3/compat/*.c; } | sort | awk -v p="$N" -v n="$OF" '(NR-1)%n==p%n' > "$O/part"
 one() { n=${1#$P/}; n=${n##*/ps3/}; o=$O/o/${n//\//_}.o
-  case $1 in *.S) $AS -mcpu=cell -c "$1" -o "$o" 2> "$o.err";; *.c) $AS -O2 -mcpu=cell -w -I"$R/ps3/compat" -I$PSL1GHT/ppu/include -c "$1" -o "$o" 2> "$o.err";; *) $CXX $F -c "$1" -o "$o" 2> "$o.err";; esac \
+  case $1 in *.S) $AS -mcpu=cell -Wa,-mregnames -c "$1" -o "$o" 2> "$o.err";; *.c) $AS -O2 -mcpu=cell -w -include $R/ps3/compat/ps3compat.h -I"$R/ps3/compat" -I$PSL1GHT/ppu/include -c "$1" -o "$o" 2> "$o.err";; *) $CXX $F -c "$1" -o "$o" 2> "$o.err";; esac \
   && echo "OK $n" || { echo "FAIL $n"; grep -m4 -E "rror:" "$o.err"; }; }
 export -f one; export R
 xargs -P "$(nproc)" -I{} bash -c 'one {}' < "$O/part" | tee "$O/result" | grep -v ^OK
