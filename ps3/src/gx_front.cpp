@@ -36,7 +36,8 @@ int mkw_renderer_stats(char*, unsigned);
 uint64_t mkw_renderer_frames(void);
 void dirty_mark(uint32_t, uint32_t);
 void spu_vtx_join(void);
-extern unsigned long long g_spu_join_ticks;
+extern unsigned long long g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks;
+extern uint64_t g_ring_wraps;
 extern uint64_t g_sg_count, g_sg_ticks[4];
 extern int g_light_report;
 void log_init(void);
@@ -268,6 +269,13 @@ void housekeeping() {
     const auto ms = [](uint32_t v) { return double(v) / 79800.0; };
     ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
         ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);
+    {   // where an average picture's time goes
+        static uint64_t was[6], n0; const uint64_t now[6] = {t, s_idle, g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks, g_ring_wraps}, n = frames - n0;
+        if (n0 && n) ps3_log("[gx] an average picture: %.1f ms, %.1f waiting for the game, %.1f for the SPUs, %.1f for the RSX to read on, %.1f for a free buffer, %.0f runs of commands\n",
+            double(now[0] - was[0]) / 79800.0 / double(n), double(now[1] - was[1]) / 79800.0 / double(n), double(now[2] - was[2]) / 79800.0 / double(n),
+            double(now[3] - was[3]) / 79800.0 / double(n), double(now[4] - was[4]) / 79800.0 / double(n), double(now[5] - was[5]) / double(n));
+        std::memcpy(was, now, sizeof was); n0 = frames;
+    }
     s_slow = {}; s_over20 = s_over30 = 0;
     if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
     static unsigned reports;

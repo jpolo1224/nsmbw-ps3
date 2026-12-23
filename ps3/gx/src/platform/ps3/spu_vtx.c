@@ -45,8 +45,8 @@ extern int mkw_gxf_spu_mode(void) __attribute__((weak));
 static u32 spu_count_wanted(void)
 {
     FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/dolphin-spucount.txt", "r");
-    /* a picture on the world map is the most: three keep up with it */
-    long v = 3;
+    /* a picture on the world map is the most: four keep up with it */
+    long v = 4;
     if (f) { if (fscanf(f, "%ld", &v) != 1) v = 2; fclose(f); }
     if (v < 1) v = 1;
     if (v > SPU_VTX_MAX_SPU) v = SPU_VTX_MAX_SPU;

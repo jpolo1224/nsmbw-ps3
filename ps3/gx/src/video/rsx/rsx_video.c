@@ -355,6 +355,8 @@ static s32 __attribute__((noinline)) call_prev_ring_callback(gcmContextData *c, 
     return (s32)r3;
 }
 
+static u64 ring_clock(void) { u64 t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
+unsigned long long g_ring_wait_ticks, g_flip_wait_ticks;       /* waiting for the RSX to read on; for a free buffer */
 static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
 {
     g_ring_wraps++;
@@ -363,7 +365,12 @@ static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
         spu_vtx_join();
     }
 #endif
-    return s_ring_cb_prev ? call_prev_ring_callback(c, count) : -1;
+    {
+        const u64 t = ring_clock();
+        const s32 v = s_ring_cb_prev ? call_prev_ring_callback(c, count) : -1;
+        g_ring_wait_ticks += ring_clock() - t;
+        return v;
+    }
 }
 
 /* Room for `words` command words in the current segment, through the same
@@ -1540,7 +1547,11 @@ void rsx_frame_end(void)
 
     /* Choose the next buffer from state the flip interrupt maintains.  Returns
      * without sleeping whenever any buffer is free. */
-    g_rsx.current = rsx_acquire_buffer();
+    {
+        const u64 t = ring_clock();
+        g_rsx.current = rsx_acquire_buffer();
+        g_flip_wait_ticks += ring_clock() - t;
+    }
 
     /* One line every ten seconds of presented frames, so a console run can see
      * the interrupts are actually firing and how often the loop had to wait. */

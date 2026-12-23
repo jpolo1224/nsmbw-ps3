@@ -411,7 +411,9 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
              * filter from level 0 (RSX LINEAR textures cannot carry mips, so
              * the chain is swizzled). A generated chain is visually equivalent
              * to the game's own mip data and needs no per-format walking. */
-            if (t->width >= 2 && t->height >= 2 &&
+            /* An image the game never minifies has no use for a chain, and a
+             * strip of values must be read exactly: both stay in plain order. */
+            if (t->width > 4 && t->height > 4 && ((t->mode0 >> 5) & 3u) != 0 &&
                 (t->width & (t->width - 1)) == 0 &&
                 (t->height & (t->height - 1)) == 0 &&
                 t->width <= 1024 && t->height <= 1024) {
@@ -785,6 +787,9 @@ static u32 s_copy_serial, s_lr_serial;
 /* Resolve one EFB-to-texture copy into its slot's surface. */
 int g_dshot_arm;
 
+static void efb_clear_now(void);
+static struct { int on, x, y, w, h, z_on, c_on, a_on; unsigned pf; u32 color, z; } s_clr;
+static void efb_clear_channels(gcmContextData *c, int c_on, int a_on, unsigned pf, u32 argb);
 static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
 {
     gcmContextData *c = rsx_context();
@@ -828,15 +833,16 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     }
     want_pitch = (sf->store_w * 4u + 63u) & ~63u;
     want_bytes = want_pitch * sf->store_h;
+    want_bytes = (want_bytes + 0xFFFFu) & ~0xFFFFu;     /* no texture shares its pages */
     if (!sf->mem || sf->bytes < want_bytes) {
         /* Grow rather than reallocate per copy: the same slot is written every
          * time the title re-renders that Mii, and an allocator round trip per
          * copy is how the texture cache used to bleed video memory. */
-        void *m = rsxMemalign(128, want_bytes);
+        void *m = rsxMemalign(65536, want_bytes);
         u32 off;
         if (!m) {
             tex_quarantine_reap(s_tex_frame, 1);
-            m = rsxMemalign(128, want_bytes);
+            m = rsxMemalign(65536, want_bytes);
         }
         if (!m)
             { LOG_WARN(LOG_CORE, "efb_copy_resolve: rsxMemalign(%u) failed", want_bytes); e->valid = 0; return; }
@@ -878,6 +884,9 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     }
     if (src_w <= 0.0f || src_h <= 0.0f)
         { e->valid = 0; return; }
+    if (s_clr.on && src_x < (float)(s_clr.x + s_clr.w) && src_x + src_w > (float)s_clr.x &&
+        src_y < (float)(s_clr.y + s_clr.h) && src_y + src_h > (float)s_clr.y)
+        efb_clear_now();
 
     /* The 3D pipe is deeply pipelined and the 2D engine is a different object
      * on the same channel: without this, the blit is free to read the render
@@ -1027,6 +1036,27 @@ static void efb_clear_channels(gcmContextData *c, int c_on, int a_on, unsigned p
     rsxClearSurface(c, which);
 }
 
+/* NSMBW copies its twenty light pictures out of one row and clears each. One
+ * clear of the whole row, before anything else is drawn, is the same thing. */
+
+static void efb_clear_now(void)
+{
+    gcmContextData *c = rsx_context();
+    if (!s_clr.on) return;
+    s_clr.on = 0;
+    if (!c || !g_rsx.inited) return;
+    rsxSetScissor(c, (u16)s_clr.x, (u16)s_clr.y, (u16)s_clr.w, (u16)s_clr.h);
+    if (s_clr.z_on) {
+        rsxSetClearDepthStencil(c, s_clr.z << 8);
+        rsxSetDepthWriteEnable(c, GCM_TRUE);        /* or the clear is a no-op */
+        rsxClearSurface(c, GCM_CLEAR_Z | GCM_CLEAR_S);
+    }
+    if ((g_rsx.efb || s_clr.y >= (int)g_rsx.height) && (s_clr.c_on || s_clr.a_on))
+        efb_clear_channels(c, s_clr.c_on, s_clr.a_on, s_clr.pf, s_clr.color);
+    pipeline_state_cache_invalidate();
+    gx_view_state_dirty();
+}
+
 static void efb_copy_clear(const BPCopy *copy, const GXState *g)
 {
     gcmContextData *c = rsx_context();
@@ -1052,93 +1082,25 @@ static void efb_copy_clear(const BPCopy *copy, const GXState *g)
     if (w <= 0 || h <= 0)
         return;
 
-    rsxSetScissor(c, (u16)x, (u16)y, (u16)w, (u16)h);
-    /* DEPTH AND STENCIL ONLY -- the colour clear is deliberately not issued.
-     *
-     * On the real machine a copy's clear empties the EMBEDDED framebuffer, a
-     * surface the video interface never scans; the XFB it just copied to keeps
-     * the picture. This backend has no separate EFB -- it renders straight
-     * into the buffer being displayed -- so clearing the copy's rect here
-     * erases pixels that have already been presented.
-     *
-     * In a race that is fatal rather than cosmetic. MKWii's post-processing
-     * takes 18,702 32x32 copies, 1,561 at 256x256 and 648 at 128x128 in a
-     * single measured interval, each one clearing its rect; together they wipe
-     * the frame, and the only draws left standing are the ones issued after
-     * the last copy -- the HUD. That is exactly the reported symptom: HUD and
-     * minimap over a black world. Suppressing the colour clear (verified live
-     * on hardware by clearing GX_STATE_EFB_CLEAR) brings the track, the
-     * grandstand, the karts and the smoke back.
-     *
-     * Depth still has to be cleared: the title renders into that rect again
-     * immediately, and leaving stale Z there would reject the new geometry.
-     * The frame-wide colour clear that rsx_frame_begin/rsx_clear issue after
-     * every flip is what actually prepares the next frame's colour.
-     *
-     * The complete fix is a dedicated EFB surface with a blit to the display
-     * buffer on the present copy, which would also stop discarding the EFB
-     * rows below 456 that the census shows the title rendering into. This is
-     * the correct behaviour for the surface we actually have today. */
     /* What the clear touches follows the pixel engine's update masks, as on
      * hardware (Dolphin: ClearScreen): depth only with Z updates on, colour
-     * only with colour or alpha updates on (the 2D fill writes all four
-     * channels; it cannot mask one).
-     * MKWii turns Z updates off for its post-processing so the scene's depth
-     * survives every intermediate copy until the depth copy reads it; clearing
-     * Z regardless handed depth of field a buffer of "far" and fogged the
-     * whole frame. */
+     * only with colour or alpha updates on. */
     {
-        unsigned pf = g->bp.pe_control & 7u;
-        int z_on = g->bp.zmode.update_enable != 0;
-        int c_on = g->bp.blend.color_update != 0;
-        int a_on = g->bp.blend.alpha_update != 0 && pf == 1u;
-        if (!z_on && !c_on && !a_on) {
-            gx_view_state_dirty();
+        const unsigned pf = g->bp.pe_control & 7u;
+        const int z_on = g->bp.zmode.update_enable != 0;
+        const int c_on = g->bp.blend.color_update != 0;
+        const int a_on = g->bp.blend.alpha_update != 0 && pf == 1u;
+        if (!z_on && !c_on && !a_on)
+            return;
+        if (s_clr.on && s_clr.y == y && s_clr.h == h && s_clr.x + s_clr.w == x && s_clr.pf == pf && s_clr.z_on == z_on &&
+            s_clr.c_on == c_on && s_clr.a_on == a_on && s_clr.color == copy->clear_color && s_clr.z == copy->clear_z) {
+            s_clr.w += w;
             return;
         }
-        if (!z_on) {
-            if ((g_rsx.efb || y >= (int)g_rsx.height) && (c_on || a_on))
-                efb_clear_channels(c, c_on, a_on, pf,
-                                   copy->clear_color);
-            /* The scissor is still the copy's rectangle. Mario Kart's bloom
-             * clears like this (Z updates off) between passes, and the
-             * combine pass straight after a 76x57 copy kept that scissor:
-             * a quarter of the bloom was right and the rest stayed white. */
-            gx_view_state_dirty();
-            return;
-        }
+        efb_clear_now();
+        s_clr.on = 1; s_clr.x = x; s_clr.y = y; s_clr.w = w; s_clr.h = h; s_clr.pf = pf;
+        s_clr.z_on = z_on; s_clr.c_on = c_on; s_clr.a_on = a_on; s_clr.color = copy->clear_color; s_clr.z = copy->clear_z;
     }
-    rsxSetClearDepthStencil(c, copy->clear_z << 8);
-    rsxSetDepthWriteEnable(c, GCM_TRUE);        /* or the clear is a no-op */
-    /* Depth still goes through rsxClearSurface, which ignores the scissor and
-     * clears the whole depth buffer. Colour must not use that call: it wipes
-     * the whole embedded framebuffer and the present then shows HUD-over-black.
-     *
-     * A 2D fill of the copy's own rectangle is the right clear, but only below
-     * the visible display. Mario Kart's bloom tiles live at EFB y=456, which
-     * scales to the first row under the 480-line picture. Filling those is
-     * safe. Filling a visible rect is not: the copies clear to 0x00000000 and
-     * the composite that should redraw the scene does not, so the present
-     * shows a black world. Leave visible colour for the once-per-frame clear. */
-    rsxClearSurface(c, GCM_CLEAR_Z | GCM_CLEAR_S);
-    /* With the dedicated EFB surface the picture reaches the screen only
-     * through the present copy, so the clear can be honoured anywhere, as the
-     * hardware does it -- the race's post-process chain depends on it (it
-     * clears between passes and rebuilds the frame in the final composite).
-     * Without one, only the rows below the display are safe to fill. */
-    {
-        unsigned pf = g->bp.pe_control & 7u;
-        int c_on = g->bp.blend.color_update != 0;
-        int a_on = g->bp.blend.alpha_update != 0 && pf == 1u;
-        if ((g_rsx.efb || y >= (int)g_rsx.height) && (c_on || a_on))
-            efb_clear_channels(c, c_on, a_on, pf,
-                               copy->clear_color);
-    }
-    pipeline_state_cache_invalidate();  /* masks/depth-write were poked raw */
-    /* The scissor is now wrong for the next draw; the per-draw cache is told
-     * so rather than restoring it here, so the cost is one re-emit on the next
-     * draw instead of a second full state block. */
-    gx_view_state_dirty();
 }
 
 unsigned g_efb_bind_maxw;
@@ -4012,6 +3974,7 @@ extern u32 g_draw_info_idx; extern int g_draw_info_arm; extern u32 g_draw_info_m
 
     prof_enter(PH_CMD);                 /* PHASE PROFILE */
     apply_pipeline_state(c, &g->bp);
+    if (s_clr.on) efb_clear_now();
     apply_view_state(c, g);
     prof_exit();
 
@@ -4834,6 +4797,7 @@ static void on_efb_copy(void *ctx, const struct GXState *state,
                 extern void spu_vtx_join(void);
                 spu_vtx_join();
 #endif
+                efb_clear_now();
                 rsx_efb_to_display();   /* EFB -> display buffer, then flip */
                 s_frame_fn(s_frame_ctx);
             }
@@ -4863,6 +4827,7 @@ static void on_efb_copy(void *ctx, const struct GXState *state,
             spu_vtx_join();     /* every queued vertex must land before the
                                  * frame's commands reach the GPU */
 #endif
+            efb_clear_now();
             rsx_efb_to_display();   /* EFB -> display buffer, then flip */
             s_frame_fn(s_frame_ctx);
         }
