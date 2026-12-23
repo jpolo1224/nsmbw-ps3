@@ -1,7 +1,7 @@
 #!/bin/bash
 # install.sh [disc|force]: puts the program (and with "disc", the game's files) on the Odin, unless a game is running there.
-R=$(cd "$(dirname "$0")/.." && pwd); S=/storage/EAB4-B680/ARMSX3; G=$S/config/dev_hdd0/game/NSMBPS301
-A() { "$HOME/Library/Android/sdk/platform-tools/adb" -P 5038 -s "${ODIN:-192.168.1.208:44687}" "$@"; }
+R=$(cd "$(dirname "$0")/.." && pwd); . "$R/tools-local/device"; G=$S/config/dev_hdd0/game/NSMBPS301
+A() { "$HOME/Library/Android/sdk/platform-tools/adb" ${ADB_AT} "$@"; }
 A get-state >/dev/null || exit 1
 last=$(A shell "tail -c 3000000 $S/cache/ARMSX3.log" | grep -aE "Quit with|Booting|SYS: Path: |Boot successful" | tail -1 | cut -c1-120); echo "last event: $last"
 # a whole log without a single start: ARMSX3 was only just opened
