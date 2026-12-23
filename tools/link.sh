@@ -12,6 +12,8 @@ bash "$R/tools/game_object.sh" "$DISC" "$O/hle.bin" | grep -E "tables|traps"
 LIBS="-lstdc++ -lc -lm -lrt -lrsx -lgcm_sys -lio -laudio -lnetctl -lnet -lsysmodule -lsysutil -lz -llv2 -lsysbase -lsysfs -lgcc"
 # The C++ library sets up its streams first of all, before the toolkit has set up memory and system calls: let it wait
 ( cd "$O" && "$B-ar" x "$L/libstdc++.a" globals_io.o && for c in $("$B-objdump" -h globals_io.o | grep -oE "\.ctors\.[0-9]+"); do "$B-objcopy" --rename-section "$c=.ctors.60000" globals_io.o; done && mv globals_io.o o/ )
+# The toolkit's glob() setup asks for memory, and has the same turn as the C library's lock setup, which has to come first
+( cd "$O" && "$B-ar" x "$L/librt.a" globfile.o && "$B-objcopy" --rename-section .ctors.65430=.ctors.65000 globfile.o && mv globfile.o o/ )
 SPRX=; [ -f "$L/lv2-sprx.o" ] && SPRX=$L/lv2-sprx.o
 link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename -T "$L/lv2.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
   --start-group $LIBS --end-group "$L/crtend.o" "$L/lv2-crtn.o" $SPRX > "$O/link.log" 2>&1; }

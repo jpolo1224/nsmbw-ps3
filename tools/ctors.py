@@ -9,4 +9,4 @@ def rd(v):
 c = next(s for s in S if f[names + s[0]:].startswith(b'.ctors\0')); e = [x for x in u('%dQ' % (c[5] // 8), c[4]) if x not in (0, 2 ** 64 - 1)][::-1]
 r = [l.split(' ', 1)[1].split(' +')[0] for l in subprocess.run([sys.executable, '-I', here + '/where.py', sys.argv[1]] + ['%x' % rd(x) for x in e], capture_output=True, text=True).stdout.splitlines()]
 print('set up first:', ', '.join(r[:6]))
-if set(r[:2]) != {'sbrk_init', '__syscalls_init'}: sys.exit('the toolkit is not set up first')
+if set(r[:2]) != {'sbrk_init', '__syscalls_init'} or r[2] != 'init_metalock': sys.exit('the toolkit is not set up first')
