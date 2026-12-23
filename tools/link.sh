@@ -10,6 +10,8 @@ for f in "$O"/o/*.o; do "$B-objcopy" -O binary -j .hle_list "$f" "$O/one.bin" 2>
 echo "$(($(stat -f %z "$O/hle.bin") / 4)) functions of ours"
 bash "$R/tools/game_object.sh" "$DISC" "$O/hle.bin" | grep -E "tables|traps"
 LIBS="-lstdc++ -lc -lm -lrt -lrsx -lgcm_sys -lio -laudio -lnetctl -lnet -lsysmodule -lsysutil -lz -llv2 -lsysbase -lsysfs -lgcc"
+# The C++ library sets up its streams first of all, before the toolkit has set up memory and system calls: let it wait
+( cd "$O" && "$B-ar" x "$L/libstdc++.a" globals_io.o && for c in $("$B-objdump" -h globals_io.o | grep -oE "\.ctors\.[0-9]+"); do "$B-objcopy" --rename-section "$c=.ctors.60000" globals_io.o; done && mv globals_io.o o/ )
 SPRX=; [ -f "$L/lv2-sprx.o" ] && SPRX=$L/lv2-sprx.o
 link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename -T "$L/lv2.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
   --start-group $LIBS --end-group "$L/crtend.o" "$L/lv2-crtn.o" $SPRX > "$O/link.log" 2>&1; }
@@ -48,5 +50,6 @@ problems | tee "$O/left.txt" | head -20
 [ -s "$O/left.txt" ] && exit 1
 tail -3 "$O/link.log"
 "$B-size" "$R/out/nsmbw.elf"
+python3 -I "$R/tools/ctors.py" "$R/out/nsmbw.elf"
 "$B-objcopy" --strip-debug "$R/out/nsmbw.elf" "$O/small.elf"
 python3 -I "$R/tools/finish.py" "$O/small.elf" "$R/out/game/tables.bin" "$R/out/EBOOT.BIN"
