@@ -181,7 +181,7 @@ extern "C" void ps3_trap_dispatch(uint32_t i, CpuContext* c) {
             return;
         }
     }
-    if (op == 31 && x == 1014) { std::memset(reinterpret_cast<void*>(uintptr_t(((a ? ra : 0) + rb) & ~31u)), 0, 32); return; }
+    if ((op == 31 || op == 4) && x == 1014) { std::memset(reinterpret_cast<void*>(uintptr_t(((a ? ra : 0) + rb) & ~31u)), 0, 32); return; }
     if (op == 31 && (x == 210 || x == 242)) return;                // segment registers: nothing here uses them
     if (op == 31 && (x == 595 || x == 659)) { c->gpr[d] = 0; return; }
     ps3_fatal("instruction %08x at %08x (called from %08x)", w, pc, c->lr);
