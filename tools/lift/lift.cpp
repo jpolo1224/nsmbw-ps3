@@ -98,7 +98,8 @@ void Lift::run() {
     }
     // code nothing is seen to reach is taken to be reached from elsewhere
     { vector<char> reached(N, 0); for (int k = 0; k < N; k++) if (target[k] >= 0) reached[target[k]] = 1;
-      for (int k = 0; k < N; k++) { bool falls = false; if (k && ins[k - 1].at + 4 == ins[k].at) { u32 w = ins[k - 1].w; D i(w); falls = !((i.op == 18 && !(w & 1)) || (i.op == 19 && (i.x == 16 || i.x == 528 || i.x == 50) && !(w & 1) && (i.d & 20) == 20)); } if (!falls && !reached[k]) entries.insert(ins[k].at); } }
+      vector<char> filler(N, 0);  // empty instructions between a jump and a loop: nothing runs them
+      for (int k = 0; k < N; k++) { bool falls = false; if (k && ins[k - 1].at + 4 == ins[k].at) { u32 w = ins[k - 1].w; D i(w); falls = !((i.op == 18 && !(w & 1)) || (i.op == 19 && (i.x == 16 || i.x == 528 || i.x == 50) && !(w & 1) && (i.d & 20) == 20)); } if (k && filler[k - 1]) falls = false; if (!falls && !reached[k]) { if (ins[k].w == 0x60000000u && !entries.count(ins[k].at)) filler[k] = 1; else if (!(k && filler[k - 1])) entries.insert(ins[k].at); } } }
     // addresses of code put together in registers: lis + addi
     for (int k = 1; k < N; k++) { D i(ins[k].w); if (i.op != 14 || !i.a) continue; for (int j = k - 1; j >= 0 && j > k - 24; j--) { D p(ins[j].w); if (p.op == 15 && p.d == i.a) { if (!p.a) { u32 v = (u32(p.imm) << 16) + i.imm; if (!(v & 3) && at(v) >= 0) entries.insert(v); } break; } } }
     // data among the code, and the empty words between functions
@@ -124,6 +125,29 @@ void Lift::run() {
             }
         }
     }
+
+    // A register whose value got lost on the way (a jump through a table, say): the nearest instruction above that sets it
+    // tells when it is the upper half of a hardware address. 0: it is not.
+    std::map<std::pair<int, int>, u32> above;
+    auto upper = [&](int k, int r) -> u32 {
+        auto f = above.insert({{k, r}, 0}); if (!f.second) return f.first->second;
+        for (int j = k - 1; j >= 0 && k - j < 6000; j--) {
+            D i(ins[j].w); const int a = i.a, d = i.d;
+            if (i.op == 15 && d == r) { u32 v = u32(i.imm) << 16; return f.first->second = !a && v >> 25 == 0xCC000000u >> 25 ? v : 0; }
+            if (ins[j].w == 0x4E800020u && r < 14) return 0;
+            if (i.op == 37 && d == 1 && a == 1) return 0;                                       // the function starts here
+            if ((i.op == 32 && a == 1 && d == r && r >= 14) || (i.op == 46 && r >= 14)) continue;  // a way out of the function
+            if ((i.op == 18 || i.op == 16 || i.op == 19) && ins[j].w & 1 && r < 14) return 0;
+            bool sets = false;
+            if (i.op == 7 || i.op == 8 || (i.op >= 12 && i.op <= 14)) sets = d == r;
+            else if (i.op >= 20 && i.op <= 29) sets = a == r;
+            else if (i.op >= 32 && i.op < 56) sets = (i.op < 44 && i.op != 36 && i.op != 37 && i.op != 38 && i.op != 39 && d == r) || (i.op & 1 && i.op != 47 && a == r);
+            else if (i.op == 57 || i.op == 61) sets = a == r;
+            else if (i.op == 31) sets = a == r || d == r;   // more than needed: then nothing is said
+            if (sets) return 0;
+        }
+        return 0;
+    };
 
     // ---- one instruction: what is known before it -> the PS3's instructions and what is known after it
     vector<Op> buf; int cur = 0; bool emit = false, grew = false;
@@ -154,6 +178,8 @@ void Lift::run() {
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
         // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
         auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
+        if (((i.op >= 32 && i.op < 62) || (i.op == 31 && (i.x & 31) == 23)) && i.op != 59 && i.op != 46 && i.op != 47 && i.a > 2 && i.a != 13 && !((s.known | s.near) >> i.a & 1))
+            if (u32 v = upper(k, i.a)) { s.known |= 1u << i.a; s.val[i.a] = v; }
         // a variable at a fixed address, and whether it holds a hardware register's
         auto fixed = [&](unsigned a, int d) -> u32 { return a == 13 ? game::SDA + d : a == 2 ? game::SDA2 + d : a && s.known >> a & 1 ? s.val[a] + d : 0; };
         auto holds = [&](u32 e) { return e && (keeps.count(e) || (e >= game::MEM1 && e + 4 <= game::IMAGE_END && !(e & 3) && word(e) >> 25 == 0xCC000000u >> 25)); };
