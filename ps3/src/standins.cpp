@@ -1,6 +1,5 @@
 // Real answers for the parts of the PC port that have no PS3 version yet (or never will). Everything else that
 // is missing gets a generated stand-in that returns 0 (tools/link.sh); these are the ones where 0 is wrong.
-#include "audio_backend.h"
 #include "hle/storage/riivolution.h"
 #include <aurora/aurora.h>
 #include <aurora/event.h>
@@ -17,12 +16,6 @@ const std::optional<SaveRedirect>& GetSaveRedirect() { static const std::optiona
 void NoteSkippedCodePart() {}
 }
 
-// Sound: taken and thrown away until there is a PS3 version
-AudioBackend& AudioBackend::Instance() { static AudioBackend one; return one; }
-bool AudioBackend::Init(uint32_t, uint32_t) { return true; }
-bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t*, size_t) { return true; }
-bool AudioBackend::PushSamplesLE16(const int16_t*, size_t) { return true; }
-
 extern "C" {
 float g_nsmbwAspectWidthFactor = 1.0f;  // 16:9
 
@@ -33,10 +26,7 @@ int64_t NsmbwOptionsMenuTakeSoundPauseWord() { return -1; }
 uint32_t NsmbwMovieSkipFilterInput(uint32_t, uint32_t hold) { return hold; }
 uint32_t NsmbwTitleQuitFilterInput(uint32_t, uint32_t hold) { return hold; }
 
-// Controllers: one player, nothing held
-uint32_t NsmbwControlsPlayerCount() { return 1; }
-uint32_t NsmbwControlsReadWpad(uint32_t) { return 0; }
-float NsmbwControlsReadTilt(uint32_t) { return 0.0f; }
+// Controllers are read in pads.cpp
 const bool* SDL_GetKeyboardState(int* count) { static const bool none[1] = {}; if (count) *count = 0; return none; }
 BOOL PADInit() { return TRUE; }
 BOOL PADReset(u32) { return TRUE; }

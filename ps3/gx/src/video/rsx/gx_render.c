@@ -128,6 +128,7 @@ typedef struct {
     u32   clean_seq;            /* dirty_seq() at which the bytes were last
                                  * known to match the decode */
     u32   bytes;                /* guest bytes the decode was made from */
+    u32   pal;                  /* hash of the palette it was decoded with */
     u32   tlut;                 /* palette selector -- same address + different
                                  * palette is a DIFFERENT texture (character
                                  * icons visibly duplicated without this) */
@@ -207,10 +208,35 @@ static void tex_remember(TexEntry *e, const BPTexture *t)
     s_tex_last_tlut = t->tlut;
 }
 
+/* Palette memory is shared: a title loads another palette into the same slot
+ * and draws the same indices with it. So the palette's contents belong to the
+ * texture's identity, not only where it sits. (NSMBW port.) */
+u32 g_tlut_gen = 1;
+static int tex_paletted(unsigned fmt) { return fmt == GX_TF_C4 || fmt == GX_TF_C8 || fmt == GX_TF_C14X2; }
+static u32 tex_palette_hash(const BPTexture *t, const BPState *bp)
+{
+    static struct { u32 tlut, fmt, gen, hash; } seen[32];
+    const u32 avail = (u32)(sizeof bp->tlut_mem / sizeof bp->tlut_mem[0]);
+    u32 slot, off, n, h, i;
+    if (!tex_paletted(t->format))
+        return 0;
+    slot = (t->tlut ^ (t->tlut >> 5) ^ t->format) & 31u;
+    if (seen[slot].gen == g_tlut_gen && seen[slot].tlut == t->tlut && seen[slot].fmt == t->format)
+        return seen[slot].hash;
+    off = (t->tlut & 0x3FFu) << 4;
+    n = t->format == GX_TF_C4 ? 16u : t->format == GX_TF_C8 ? 256u : 16384u;
+    if (off >= avail) off = 0;
+    if (n > avail - off) n = avail - off;
+    for (h = 2166136261u, i = 0; i < n; i++) { h ^= bp->tlut_mem[off + i]; h *= 16777619u; }
+    seen[slot].tlut = t->tlut; seen[slot].fmt = t->format; seen[slot].gen = g_tlut_gen; seen[slot].hash = h;
+    return h;
+}
+
 static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
 {
+    const u32 pal = tex_palette_hash(t, bp);
     u32 h = (t->address >> 5) * 2654435761u ^ (t->format * 97u)
-          ^ (t->width * 31u) ^ t->height ^ (t->tlut * 131u);
+          ^ (t->width * 31u) ^ t->height ^ (t->tlut * 131u) ^ (pal * 2654435761u >> 7);
     unsigned probe;
     u32 wh;
 
@@ -223,7 +249,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
     if (s_tex_last && s_tex_last->valid &&
         s_tex_last->addr == t->address && s_tex_last->fmt == t->format &&
         s_tex_last->width == t->width && s_tex_last->height == t->height &&
-        s_tex_last->tlut == t->tlut &&
+        s_tex_last->tlut == t->tlut && s_tex_last->pal == pal &&
         s_tex_last_addr == t->address && s_tex_last_fmt == t->format &&
         s_tex_last_wh == wh && s_tex_last_tlut == t->tlut &&
         tex_entry_clean(s_tex_last)) {
@@ -237,7 +263,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
         TexEntry *e = &s_texcache[(h + probe) % TEXCACHE_SLOTS];
         if (e->valid && e->addr == t->address && e->fmt == t->format &&
             e->width == t->width && e->height == t->height &&
-            e->tlut == t->tlut) {
+            e->tlut == t->tlut && e->pal == pal) {
             u32 ch;
             /* Revalidate the content AT MOST once per frame per entry. The
              * hash is 64 strided guest reads; at the race's ~15k binds/frame
@@ -436,6 +462,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             e->bytes      = tex_image_bytes((GXTextureFormat)t->format,
                                             t->width, t->height);
             e->tlut   = t->tlut;
+            e->pal    = pal;
             e->addr   = t->address;
             e->fmt    = (u8)t->format;
             e->width  = (u16)t->width;
@@ -1381,7 +1408,7 @@ static void efb_bind_zero(gcmContextData *c, unsigned unit)
  * (and no copy at all, for a unit holding a copy's surface), and the entry
  * still clean is the same bind. */
 static struct {
-    u32 addr, fmtwh, mode0, mode1, tlut, frame, cgen, ngen;
+    u32 addr, fmtwh, mode0, mode1, tlut, frame, cgen, ngen, pgen;
     TexEntry *e;                /* NULL: an EFB copy surface is bound */
     int valid;
 } s_ufast[8];
@@ -1397,6 +1424,7 @@ static void ufast_note(unsigned unit, const BPTexture *t, TexEntry *e)
     s_ufast[unit].frame = s_tex_frame;
     s_ufast[unit].cgen  = efb_copy_generation();
     s_ufast[unit].ngen  = efb_copy_note_generation();
+    s_ufast[unit].pgen  = tex_paletted(t->format) ? g_tlut_gen : 0;
     s_ufast[unit].e     = e;
     s_ufast[unit].valid = 1;
 }
@@ -1412,6 +1440,7 @@ static void texcache_bind(gcmContextData *c, unsigned unit, const BPTexture *t,
         s_ufast[unit].mode1 == t->mode1 && s_ufast[unit].tlut == t->tlut &&
         s_ufast[unit].fmtwh == ((t->format << 26) ^ ((u32)t->width << 13) ^ t->height) &&
         s_ufast[unit].cgen == efb_copy_generation() &&
+        s_ufast[unit].pgen == (tex_paletted(t->format) ? g_tlut_gen : 0) &&
         (s_ufast[unit].e ? tex_entry_clean(s_ufast[unit].e)
                          : s_ufast[unit].ngen == efb_copy_note_generation())) {
         g_tex_binds++;
@@ -3308,6 +3337,46 @@ static void on_draw_impl(void *ctx, const struct GXState *state, GXPrimitive pri
                          unsigned vat, u16 vertex_count, u32 data_addr,
                          u32 vertex_size);
 
+/* Texture coordinates made from the position or the normal of a skinned vertex.
+ *
+ * The vertex reaches the RSX with its joint's matrix already applied, but the
+ * texture matrix the title chose for that joint expects it as it was in the
+ * model. NW4R loads each joint's normal matrix a second time as a texture
+ * matrix, 30 rows further on, to look up light by the direction a surface
+ * faces; applying that on top turned every normal twice and the light came
+ * from the wrong place, mostly the black rim. What remains to be applied is
+ * the texture matrix times the inverse of the joint's own: the identity in that
+ * case, and the same for every joint of a shape. (NSMBW port.) */
+static void texmtx_after_skin(const XFState *xf, unsigned pn, unsigned tn, unsigned row, f32 out[12])
+{
+    union { u32 u; f32 f; } cv;
+    f32 t[3][4], m[3][3], at[3] = {0.0f, 0.0f, 0.0f}, inv[3][3], det;
+    unsigned i, k;
+    for (i = 0; i < 3; i++) {
+        for (k = 0; k < 4; k++) { cv.u = xf->mem[tn * 4u + i * 4u + k]; t[i][k] = cv.f; }
+        for (k = 0; k < 3; k++) {
+            cv.u = row ? xf->mem[0x400u + 3u * (pn & 31u) + i * 3u + k] : xf->mem[pn * 4u + i * 4u + k];
+            m[i][k] = cv.f;
+        }
+        if (!row) { cv.u = xf->mem[pn * 4u + i * 4u + 3u]; at[i] = cv.f; }
+    }
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 3; k++) {
+            const unsigned a = (k + 1u) % 3u, b = (k + 2u) % 3u, c = (i + 1u) % 3u, d = (i + 2u) % 3u;
+            inv[i][k] = m[a][c] * m[b][d] - m[a][d] * m[b][c];
+        }
+    det = m[0][0] * inv[0][0] + m[0][1] * inv[1][0] + m[0][2] * inv[2][0];
+    if (det == 0.0f) {
+        for (i = 0; i < 12; i++) out[i] = t[i / 4u][i % 4u];
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        for (k = 0; k < 3; k++)
+            out[i * 4 + k] = (t[i][0] * inv[0][k] + t[i][1] * inv[1][k] + t[i][2] * inv[2][k]) / det;
+        out[i * 4 + 3] = t[i][3] - out[i * 4] * at[0] - out[i * 4 + 1] * at[1] - out[i * 4 + 2] * at[2];
+    }
+}
+
 /* The draw path, with its head (debug filters, culling, the batching
  * decision) timed as dd_pre; the wrapper keeps the region stack balanced
  * whichever way the path returns. */
@@ -3899,7 +3968,7 @@ decode_done:
             k2v[4]=sh->xinfo->texgens | ((u32)sh->xinfo->uses_posmtx<<8);
             k2v[5]=g->xf.mem[0x101A]; /* viewport z scale raw */
             k2v[6]=g->xf.mem[0x101D]; /* viewport z offset raw */
-            k2v[7]=0;
+            k2v[7]=posmtx_idx == 0xFFu ? mem_read8(data_addr) & 0x3Fu : 0;
             if (lk_valid && memcmp(k2v, lk, sizeof lk) == 0)
                 goto matrices_done;
             memcpy(lk, k2v, sizeof lk); lk_valid = 1;
@@ -3962,6 +4031,11 @@ decode_done:
                                  (vector float){1.0f, 0.0f, 0.0f, 0.0f},
                                  (vector float){0.0f, 1.0f, 0.0f, 0.0f},
                                  (vector float){0.0f, 0.0f, 1.0f, 0.0f}, w1);
+                } else if (posmtx_idx == 0xFFu && (srcrow_tg == 0 || srcrow_tg == 1)) {
+                    f32 rest[12] __attribute__((aligned(16)));
+                    texmtx_after_skin(&g->xf, mem_read8(data_addr) & 0x3Fu, texmtx_idx[r2], srcrow_tg, rest);
+                    rsx_vpc_rows(XF_CONST_TEXMTX(r2), 4, vec_ld(0, rest), vec_ld(16, rest),
+                                 vec_ld(32, rest), w1);
                 } else {
                     const u32 *traw = &g->xf.mem[texmtx_idx[r2] * 4u];
                     rsx_vpc_rows(XF_CONST_TEXMTX(r2), 4, vld_u(traw), vld_u(traw + 4),
@@ -4334,7 +4408,7 @@ static void on_draw_run(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
     const u32 lo = g->parser.cp.vcd_lo;
     const u32 skip = lo & 1u;                       /* PNMTXIDX byte */
     const u32 keyn = (u32)__builtin_popcount((lo >> 1) & 0xFFu);
-    u8 key[8];
+    u8 key[8], rel[8];
     u32 pos = 0, n, seg_pos, seg_prims, seg_verts, seg_nidx, k;
     u8 op;
 
@@ -4354,15 +4428,24 @@ static void on_draw_run(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
      * different ones. */
     if (!run_next(cmd_addr, cmd_bytes, vsize, &pos, &op, &n))
         return;
+    /* A jointed shape names a texture matrix per joint, alongside its position
+     * matrix. What is left to do after skinning is the same for all of them
+     * (texmtx_after_skin), so only the distance between the two counts. */
+    for (k = 0, n = 0; k < 8u; k++)
+        if (lo >> (1 + k) & 1u) {
+            const unsigned row = (g->xf.mem[0x1040 + k] >> 7) & 0x1Fu;
+            rel[n++] = skip && row <= 1u;
+        }
+#define RUN_KEY(at, k) (u8)(mem_read8((at) + 3u + skip + (k)) - (rel[k] ? mem_read8((at) + 3u) : 0u))
     for (k = 0; k < keyn; k++)
-        key[k] = mem_read8(cmd_addr + pos + 3u + skip + k);
+        key[k] = RUN_KEY(cmd_addr + pos, k);
     seg_pos = pos; seg_prims = 0; seg_verts = 0; seg_nidx = 0;
     while (run_next(cmd_addr, cmd_bytes, vsize, &pos, &op, &n)) {
         u32 pi = batch_index_count((GXPrimitive)(op & 0xF8u), n);
         int same = 1;
         if (n)
             for (k = 0; k < keyn; k++)
-                if (mem_read8(cmd_addr + pos + 3u + skip + k) != key[k]) { same = 0; break; }
+                if (RUN_KEY(cmd_addr + pos, k) != key[k]) { same = 0; break; }
         if (!same) {
             g_run_splits++;
             if (skip) {
@@ -4379,7 +4462,7 @@ static void on_draw_run(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
             run_issue(ctx, g, vat, cmd_addr + seg_pos, pos - seg_pos, seg_prims,
                       seg_verts, seg_nidx, vsize);
             for (k = 0; k < keyn; k++)
-                key[k] = mem_read8(cmd_addr + pos + 3u + skip + k);
+                key[k] = RUN_KEY(cmd_addr + pos, k);
             seg_pos = pos; seg_prims = 0; seg_verts = 0; seg_nidx = 0;
         }
         seg_prims++; seg_verts += n; seg_nidx += pi;

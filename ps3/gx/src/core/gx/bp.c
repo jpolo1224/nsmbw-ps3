@@ -476,7 +476,8 @@ void bp_write(BPState *bp, u8 reg, u32 value)
     if (reg == 0x65) {
         u32 dst   = (value & 0x3FFu) << 5;          /* TMEM byte offset */
         u32 count = ((value >> 10) & 0x3FFu) << 4;  /* entries (16-bit) */
-        u32 i;
+        u32 i, changed = 0;
+        extern u32 g_tlut_gen;
         if (count == 0) count = 16;
         /* bp.c models registers and deliberately does not reach into guest
          * memory; the embedder supplies the reader. */
@@ -485,8 +486,11 @@ void bp_write(BPState *bp, u8 reg, u32 value)
                 u32 di = (dst >> 1) + i;
                 if (di >= (u32)(sizeof bp->tlut_mem /
                                 sizeof bp->tlut_mem[0])) break;
-                bp->tlut_mem[di] = bp->read16(bp->tlut_src + i * 2u);
+                {   u16 v = bp->read16(bp->tlut_src + i * 2u);
+                    if (bp->tlut_mem[di] != v) { bp->tlut_mem[di] = v; changed = 1; }
+                }
             }
+            if (changed) g_tlut_gen++;
             bp->tlut_loaded = 1;
         }
         return;

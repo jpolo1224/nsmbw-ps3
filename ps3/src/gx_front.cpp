@@ -15,6 +15,7 @@
 #include <sysutil/sysutil.h>
 #include <unistd.h>
 
+uint32_t ps3_sound_gaps();
 extern "C" {
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
     void* ctx;
@@ -34,6 +35,7 @@ const GxSink* mkw_renderer_sink(void);
 int mkw_renderer_stats(char*, unsigned);
 uint64_t mkw_renderer_frames(void);
 void dirty_mark(uint32_t, uint32_t);
+void spu_vtx_join(void);
 void log_init(void);
 int32_t OS__DisableInterrupts_801a65ac();
 int32_t OS__RestoreInterrupts_801a65d4(int32_t);
@@ -71,7 +73,7 @@ template <class T> void setReg(uint32_t o, T v) { std::memcpy(s_reg + o, &v, siz
 
 // ---- the ring between the two threads. It lies in the game's address range, so that a corner in it has an address like
 // one in a display list. In front of it is room for the head of a command that the ring's end cuts in two.
-constexpr uint32_t RING_MEMORY = 0x9C000000u, BEFORE = 512u << 10, RING = 2u << 20;
+constexpr uint32_t RING_MEMORY = 0x9C000000u, BEFORE = 512u << 10, RING = 2u << 20, LEFT = 256u << 10;
 uint8_t* const s_ring = reinterpret_cast<uint8_t*>(uintptr_t(RING_MEMORY + BEFORE));
 std::atomic<uint64_t> s_written{0}, s_read{0};
 uint64_t s_rung = 0, s_stalls = 0;
@@ -81,7 +83,8 @@ void publish() { s_rung = s_written.load(std::memory_order_relaxed); s_work.ring
 void toRing(const uint8_t* p, uint32_t n) {
     while (n) {
         const uint64_t at = s_written.load(std::memory_order_relaxed);
-        uint64_t room = RING - (at - s_read.load(std::memory_order_acquire));
+        // the SPUs may still be reading corners from commands already gone through
+        const uint64_t used = at - s_read.load(std::memory_order_acquire), room = used < RING - LEFT ? RING - LEFT - used : 0;
         if (!room) { s_stalls++; publish(); usleep(50); continue; }
         const uint32_t off = uint32_t(at % RING);
         uint32_t k = n < room ? n : uint32_t(room);
@@ -154,8 +157,9 @@ void loadCp(uint8_t r, uint32_t v) {
 void loadBp(uint32_t w) {
     s_sink->load_bp(s_sink->ctx, w);
     switch (w >> 24) {
-        case 0x45: if (w & 2) s_finish.fetch_add(1, std::memory_order_release); break;
+        case 0x45: if (w & 2) { spu_vtx_join(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
         case 0x47: case 0x48:
+            if (w >> 24 == 0x48) spu_vtx_join();
             __atomic_store_n(reinterpret_cast<uint16_t*>(s_reg + PE_TOKEN), uint16_t(w), __ATOMIC_RELEASE);
             if (w >> 24 == 0x48) s_token.fetch_add(1, std::memory_order_release);
             break;
@@ -242,8 +246,8 @@ void housekeeping() {
     last = t; sysUtilCheckCallback();
     if (t - report < 79800000ull * 10) return;
     const uint64_t frames = mkw_renderer_frames(); static char text[4096];
-    ps3_log("[gx] %.1f pictures a second, %llu drawn, %llu lists, %llu unknown, %llu waits for room\n", report ? double(frames - shown) * 79800000.0 / double(t - report) : 0.0,
-        (unsigned long long)s_draws, (unsigned long long)s_lists, (unsigned long long)s_unknown, (unsigned long long)s_stalls);
+    ps3_log("[gx] %.1f pictures a second, %llu drawn, %llu lists, %llu unknown, %llu waits for room, %u gaps in the sound\n", report ? double(frames - shown) * 79800000.0 / double(t - report) : 0.0,
+        (unsigned long long)s_draws, (unsigned long long)s_lists, (unsigned long long)s_unknown, (unsigned long long)s_stalls, unsigned(ps3_sound_gaps()));
     static unsigned reports;
     if (reports++ < 6 || reports % 30 == 0) { mkw_renderer_stats(text, sizeof text); ps3_log("%s\n", text); }
     report = t; shown = frames;
