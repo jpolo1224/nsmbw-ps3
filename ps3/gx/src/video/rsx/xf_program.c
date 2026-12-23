@@ -50,6 +50,7 @@
  * result was a material whose red channel came from a reciprocal square root,
  * and only red, because that is the one component the scratch touches. */
 #define XR_MAT      8
+#define XR_CHAN(c)  (9 + (c))   /* a finished channel, for texgens that read it */
 
 /* ------------------------------------------------------------------ */
 
@@ -156,6 +157,13 @@ static void emit_normalize(VPEmitter *e, unsigned dst, VPSrc src,
 {
     vp_emit_vec(e, VP_VEC_DP3, scratch, 0, VP_MASK_X, 0,
                 src, src, vp_none());
+    /* A vector of no length stays (0,0,0), as on the hardware, instead of
+     * becoming 0 times infinity: a lit shape without normals. */
+    vp_emit_vec(e, VP_VEC_SEQ, scratch, 0, VP_MASK_Y, 0,
+                vp_swizzle(vp_temp(scratch), 0, 0, 0, 0), vp_zero_src(), vp_none());
+    vp_emit_vec(e, VP_VEC_ADD, scratch, 0, VP_MASK_X, 0,
+                vp_swizzle(vp_temp(scratch), 0, 0, 0, 0),
+                vp_swizzle(vp_temp(scratch), 1, 1, 1, 1), vp_none());
     vp_emit_sca(e, VP_SCA_RSQ, scratch, 0, VP_MASK_X,  0,
                 vp_swizzle(vp_temp(scratch), 0, 0, 0, 0));
     vp_emit_vec(e, VP_VEC_MUL, dst, 0, VP_MASK_X | VP_MASK_Y | VP_MASK_Z, 0,
@@ -265,11 +273,47 @@ static void emit_light(VPEmitter *e, unsigned light, unsigned attn,
         vp_emit_vec(e, VP_VEC_MUL, XR_TMP, 0, VP_MASK_X, 0,
                     vp_swizzle(vp_temp(XR_TMP2), 3, 3, 3, 3),
                     vp_swizzle(vp_temp(XR_TMP), 3, 3, 3, 3), vp_none());
+    } else if (attn == 1) {
+        /* Specular: the light's direction is the half angle, and the same
+         * angle feeds both quadratics:
+         *     a    = N.L >= 0 ? max(0, N.H) : 0
+         *     attn = max(0, cosatt . (1,a,a^2)) / (distatt . (1,a,a^2))
+         * With a diffuse function the hardware takes distatt normalised; its
+         * length is in the constant's w (xf_light_constants). */
+        emit_normalize(e, XR_LDIR, vp_temp(XR_LDIR), XR_TMP2);
+        vp_emit_vec(e, VP_VEC_DP3, XR_TMP2, 0, VP_MASK_W, 0,
+                    vp_temp(XR_NRM), vp_temp(XR_LDIR), vp_none());
+        vp_emit_vec(e, VP_VEC_SGE, XR_TMP2, 0, VP_MASK_W, 0,
+                    vp_swizzle(vp_temp(XR_TMP2), 3, 3, 3, 3), vp_zero_src(), vp_none());
+        vp_emit_vec(e, VP_VEC_DP3, XR_TMP, 0, VP_MASK_W, 0,
+                    vp_temp(XR_NRM), vp_const(base + XF_LIGHT_DIR), vp_none());
+        vp_emit_vec(e, VP_VEC_MAX, XR_TMP, 0, VP_MASK_W, 0,
+                    vp_swizzle(vp_temp(XR_TMP), 3, 3, 3, 3), vp_zero_src(), vp_none());
+        vp_emit_vec(e, VP_VEC_MUL, XR_TMP2, 0, VP_MASK_Y, 0,
+                    vp_swizzle(vp_temp(XR_TMP), 3, 3, 3, 3),
+                    vp_swizzle(vp_temp(XR_TMP2), 3, 3, 3, 3), vp_none());
+        emit_set_one(e, XR_TMP2, VP_MASK_X);
+        vp_emit_vec(e, VP_VEC_MUL, XR_TMP2, 0, VP_MASK_Z, 0,
+                    vp_swizzle(vp_temp(XR_TMP2), 1, 1, 1, 1),
+                    vp_swizzle(vp_temp(XR_TMP2), 1, 1, 1, 1), vp_none());
+        vp_emit_vec(e, VP_VEC_DP3, XR_TMP, 0, VP_MASK_X, 0,
+                    vp_const(base + XF_LIGHT_COSATT), vp_temp(XR_TMP2), vp_none());
+        vp_emit_vec(e, VP_VEC_MAX, XR_TMP, 0, VP_MASK_X, 0,
+                    vp_swizzle(vp_temp(XR_TMP), 0, 0, 0, 0), vp_zero_src(), vp_none());
+        vp_emit_vec(e, VP_VEC_DP3, XR_TMP, 0, VP_MASK_W, 0,
+                    vp_const(base + XF_LIGHT_DISTATT), vp_temp(XR_TMP2), vp_none());
+        vp_emit_sca(e, VP_SCA_RCP, XR_TMP, 0, VP_MASK_W, 0,
+                    vp_swizzle(vp_temp(XR_TMP), 3, 3, 3, 3));
+        vp_emit_vec(e, VP_VEC_MUL, XR_TMP, 0, VP_MASK_X, 0,
+                    vp_swizzle(vp_temp(XR_TMP), 0, 0, 0, 0),
+                    vp_swizzle(vp_temp(XR_TMP), 3, 3, 3, 3), vp_none());
+        if (diffuse != 0)
+            vp_emit_vec(e, VP_VEC_MUL, XR_TMP, 0, VP_MASK_X, 0,
+                        vp_swizzle(vp_temp(XR_TMP), 0, 0, 0, 0),
+                        vp_swizzle(vp_const(base + XF_LIGHT_DISTATT), 3, 3, 3, 3), vp_none());
     } else {
-        /* None and Dir behave identically here: full strength, direction from
-         * the vertex to the light. The specular form is folded onto them
-         * rather than approximated -- no material measured on the disc selects
-         * it, and a highlight computed wrongly is worse than no highlight. */
+        /* None and Dir are the same: full strength, direction from the vertex
+         * to the light. */
         emit_normalize(e, XR_LDIR, vp_temp(XR_LDIR), XR_TMP2);
         emit_set_one(e, XR_TMP, VP_MASK_X);
     }
@@ -305,7 +349,7 @@ static void emit_light(VPEmitter *e, unsigned light, unsigned attn,
 int g_xf_show_mode;
 
 static void emit_channel(VPEmitter *e, const GXState *g, unsigned chan,
-                         unsigned *lights_used)
+                         unsigned *lights_used, int keep)
 {
     u32 ccol = g->xf.mem[0x100E + chan];
     u32 calp = g->xf.mem[0x1010 + chan];
@@ -376,6 +420,9 @@ static void emit_channel(VPEmitter *e, const GXState *g, unsigned chan,
     else
         vp_emit_vec(e, VP_VEC_MUL, out, 1, VP_MASK_ALL, 0,
                     vp_temp(XR_MAT), vp_temp(XR_ACC), vp_none());
+    if (keep)
+        vp_emit_vec(e, VP_VEC_MUL, XR_CHAN(chan), 0, VP_MASK_ALL, 0,
+                    vp_temp(XR_MAT), vp_temp(XR_ACC), vp_none());
 }
 
 /* ------------------------------------------------------------------ */
@@ -428,7 +475,7 @@ static void emit_project(VPEmitter *e, unsigned reg)
 
 static void emit_texgen(VPEmitter *e, const GXState *g, unsigned n,
                         unsigned *post_used, unsigned *uses_normal,
-                        unsigned *uses_posmtx, int mirror)
+                        unsigned *uses_posmtx, int mirror, unsigned kept)
 {
     u32 info = g->xf.mem[0x1040 + n];
     unsigned type = TG_TYPE(info);
@@ -453,9 +500,10 @@ static void emit_texgen(VPEmitter *e, const GXState *g, unsigned n,
      * texgens are regular -- so inventing a lowering for it would be
      * untestable code on a path nothing takes. */
     if (type == 2 || type == 3) {
-        unsigned src = (type == 2) ? VP_IN_COL0 : VP_IN_COL1;
+        unsigned chan = type - 2u, src = chan ? VP_IN_COL1 : VP_IN_COL0;
         vp_emit_vec(e, VP_VEC_MOV, XR_TCRES, 0, VP_MASK_X | VP_MASK_Y, 0,
-                    vp_input(src), vp_none(), vp_none());
+                    (kept & (1u << chan)) ? vp_temp(XR_CHAN(chan)) : vp_input(src),
+                    vp_none(), vp_none());
         emit_set_one(e, XR_TCRES, VP_MASK_Z | VP_MASK_W);
         vp_emit_vec(e, VP_VEC_MOV, VP_OUT_TEX(n), 1, VP_MASK_ALL, 0,
                     vp_temp(XR_TCRES), vp_none(), vp_none());
@@ -640,7 +688,8 @@ void xf_light_constants(const XFState *xf, unsigned light, f32 out[20])
         out[9] > -1e-5f && out[9] < 1e-5f &&
         out[10] > -1e-5f && out[10] < 1e-5f)
         out[8] = 1e-5f;
-    out[11] = 0.0f;
+    /* Its length: the specular form divides by it normalised. */
+    out[11] = (f32)sqrt((double)(out[8] * out[8] + out[9] * out[9] + out[10] * out[10]));
     for (k = 0; k < 3; k++) out[12 + k] = xf_float(raw[10 + k]);  /* position */
     out[15] = 1.0f;
     for (k = 0; k < 3; k++) out[16 + k] = xf_float(raw[13 + k]);  /* direction */
@@ -716,6 +765,7 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
     unsigned lights_used = 0, post_used = 0, uses_normal = 0, uses_posmtx = 0;
     unsigned uses_channels = 0;
     int mirror = g_xf_mirror != 0;
+    unsigned wanted = 0, kept = 0;      /* channels a texgen reads as a coordinate */
 
     if (info)
         memset(info, 0, sizeof *info);
@@ -724,6 +774,12 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
         texgens = GX_NUM_TEXCOORD;
     if (colors > 2)
         colors = 2;
+
+    if (texgen_on)
+        for (n = 0; n < texgens; n++) {
+            unsigned type = TG_TYPE(g->xf.mem[0x1040 + n]);
+            if (type == 2 || type == 3) wanted |= 1u << (type - 2u);
+        }
 
     /* Position: the only thing every vertex program must do.
      *
@@ -790,9 +846,10 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
             uses_normal = 1;
             uses_posmtx = 1;
         }
-        emit_channel(e, g, 0, &lights_used);
+        emit_channel(e, g, 0, &lights_used, wanted & 1u);
         if (colors >= 2)
-            emit_channel(e, g, 1, &lights_used);
+            emit_channel(e, g, 1, &lights_used, wanted & 2u);
+        kept = wanted & (colors >= 2 ? 3u : 1u);
         uses_channels = 1;
     } else {
         /* No colour channel configured -- or the group switched off. The
@@ -836,7 +893,7 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
                         vp_const(XFM_IDX + 2), vp_none(), vp_none());
         if (texgen_on)
             emit_texgen(e, g, n, &post_used, &uses_normal, &uses_posmtx,
-                        mirror);
+                        mirror, kept);
         else
             emit_transform(e, VP_OUT_TEX(n), 1, vp_input(VP_IN_TEX(n)),
                            XF_CONST_TEXMTX(n));

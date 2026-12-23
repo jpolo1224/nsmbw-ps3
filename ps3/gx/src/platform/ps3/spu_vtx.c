@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <malloc.h>
 #include <sys/spu.h>
+#include <sys/thread.h>
 #include <rsx/rsx.h>
 #include "../../common/log.h"
 #include "../../core/mem/memmap.h"
@@ -44,9 +45,9 @@ extern int mkw_gxf_spu_mode(void) __attribute__((weak));
 static u32 spu_count_wanted(void)
 {
     FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/dolphin-spucount.txt", "r");
-    /* six for the game: the audio mixer has one, the GX parser one when it runs */
-    long v = (mkw_gxf_spu_mode && mkw_gxf_spu_mode()) ? 4 : 5;
-    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 5; fclose(f); }
+    /* a picture here is some 18,000 corners: two are plenty */
+    long v = 2;
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 2; fclose(f); }
     if (v < 1) v = 1;
     if (v > SPU_VTX_MAX_SPU) v = SPU_VTX_MAX_SPU;
     return (u32)v;
@@ -57,6 +58,8 @@ static u8   *s_arena;             /* main memory, RSX-mapped */
 static u32   s_arena_off;         /* RSX IO offset of the arena */
 static int   s_on;
 static u32   s_grp;
+static sys_spu_thread_t s_thread[SPU_VTX_MAX_SPU];
+static u32   s_woken[SPU_VTX_MAX_SPU];   /* the last sleep number signalled */
 static sysSpuImage s_img;
 
 u64 g_spu_jobs, g_spu_fallbacks, g_spu_join_timeouts, g_spu_too_big;
@@ -76,6 +79,38 @@ static u32 spu_done_min(void)
         if ((s32)(d - m) < 0) m = d;
     }
     return m;
+}
+
+/* Wake every consumer that went to sleep. After a HEAD store: the sync is what
+ * keeps "HEAD written, then the number read" in that order (see vtx_spu.c). */
+static void spu_wake(void)
+{
+    u32 i;
+    __asm__ volatile("sync" ::: "memory");
+    for (i = 0; i < s_nspu; i++) {
+        u32 n = *(volatile u32 *)(s_ring + SPU_OFF_SLEEP + i * SPU_LINE);
+        if (n != s_woken[i]) {
+            s_woken[i] = n;
+            sysSpuThreadWriteSignal(s_thread[i], 0, 1);
+        }
+    }
+}
+
+/* One turn of a wait for the SPUs: a short spin, then the core goes to whoever
+ * else wants it. Returns 0 after ten seconds without an end to it. */
+static u64 timebase(void)
+{
+    u64 t;
+    do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu));
+    return t;
+}
+static int wait_turn(u32 *spins, u64 *from)
+{
+    if (++*spins < 2000u) return 1;
+    if (!*from) *from = timebase();
+    else if (timebase() - *from > 79800000ull * 10u) return 0;
+    sysThreadYield();
+    return 1;
 }
 
 int spu_vtx_consumer_stats(unsigned i, u32 *w8)
@@ -197,7 +232,6 @@ void spu_vtx_init(void)
         char elfPath[300];
         FILE *ef;
         size_t n;
-        u32 thr;
         sysSpuThreadArgument arg;
         sysSpuThreadGroupAttribute gattr;
         sysSpuThreadAttribute tattr;
@@ -251,7 +285,7 @@ void spu_vtx_init(void)
                 memset(&arg, 0, sizeof arg);
                 arg.arg0 = (u64)(uintptr_t)s_ring;
                 arg.arg1 = (u64)i;          /* consumer index */
-                if ((rc = sysSpuThreadInitialize(&thr, s_grp, i, &s_img,
+                if ((rc = sysSpuThreadInitialize(&s_thread[i], s_grp, i, &s_img,
                                                  &tattr, &arg)) != 0) {
                     LOG_WARN(LOG_CORE, "spu_vtx: thread %u init rc=%08x", i, rc);
                     return;
@@ -291,12 +325,17 @@ void spu_vtx_init(void)
 unsigned long long g_spu_join_calls;
 unsigned long long g_spu_join_spun;    /* joins that spun at least once */
 unsigned long long g_spu_join_spins;   /* total spin iterations         */
+unsigned long long g_spu_join_ticks;   /* time spent waiting            */
 
 void spu_vtx_join(void)
 {
     u32 spins = 0;
+    u64 from = 0, t0;
     if (!s_on) return;
     g_spu_join_calls++;
+    if ((s32)(spu_done_min() - *ring_word(SPU_OFF_HEAD)) >= 0) return;
+    spu_wake();
+    t0 = timebase();
     prof_enter(PH_SPUWAIT);
     /* Spin politely.
      *
@@ -309,7 +348,7 @@ void spu_vtx_join(void)
      * medium on the way out. */
     __asm__ __volatile__("or 1,1,1" ::: "memory");
     while ((s32)(spu_done_min() - *ring_word(SPU_OFF_HEAD)) < 0) {
-        if (++spins > SPIN_LIMIT) {
+        if (!wait_turn(&spins, &from)) {
             g_spu_join_spins += spins;
             if (spins) g_spu_join_spun++;
             prof_exit();
@@ -327,6 +366,7 @@ void spu_vtx_join(void)
     __asm__ __volatile__("or 2,2,2" ::: "memory");           /* cctpm */
     g_spu_join_spins += spins;
     if (spins) g_spu_join_spun++;
+    g_spu_join_ticks += timebase() - t0;
     prof_exit();
 }
 
@@ -376,6 +416,7 @@ u64 g_spu_skin_copies, g_spu_skin_reuses;
 uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen)
 {
     u32 h, slot, spins = 0;
+    u64 from = 0;
     u8 *d;
     if (!s_on || !s_skin || !src || bytes == 0 || bytes > SPU_SKIN_BYTES)
         return 0;
@@ -392,7 +433,8 @@ uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen)
          * normally answered from the cache. */
         while ((s32)(s_done_cache - s_skin_last[slot]) <= 0) {
             s_done_cache = spu_done_min();
-            if (++spins > SPIN_LIMIT) {
+            if (!spins) spu_wake();
+            if (!wait_turn(&spins, &from)) {
                 g_spu_join_timeouts++;
                 s_on = 0;
                 LOG_WARN(LOG_CORE, "spu_vtx: SKIN STALL -- SPU path disabled");
@@ -415,6 +457,7 @@ uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen)
 int spu_vtx_submit(const SpuVtxJob *job)
 {
     u32 h, spins = 0;
+    u64 from = 0;
     if (!s_on) return -1;
     h = *ring_word(SPU_OFF_HEAD);
     /* Only re-read DONE when the CACHED value says the ring might be full.
@@ -426,7 +469,8 @@ int spu_vtx_submit(const SpuVtxJob *job)
         s_done_cache = spu_done_min();
     while (h - s_done_cache >= SPU_VTX_RING) {
         s_done_cache = spu_done_min();
-        if (++spins > SPIN_LIMIT) {
+        if (!spins) spu_wake();
+        if (!wait_turn(&spins, &from)) {
             g_spu_join_timeouts++;
             s_on = 0;
             LOG_WARN(LOG_CORE, "spu_vtx: RING STALL -- SPU path disabled");
@@ -452,6 +496,9 @@ int spu_vtx_submit(const SpuVtxJob *job)
      * already ordered by the barrier above. It is gone. */
     __asm__ volatile("lwsync" ::: "memory");
     *ring_word(SPU_OFF_HEAD) = h + 1;
+    /* Every eighth job, not every one: a wake is a system call. Whoever needs
+     * the results waits in spu_vtx_join, which wakes them all. */
+    if ((h & 7u) == 7u) spu_wake();
     g_spu_jobs++;
     return 0;
 }
@@ -482,6 +529,6 @@ void spu_vtx_shutdown(void)
 {
     if (!s_ring) return;
     *ring_word(SPU_OFF_QUIT) = 1;
-    __asm__ volatile("sync" ::: "memory");
+    spu_wake();
     s_on = 0;
 }

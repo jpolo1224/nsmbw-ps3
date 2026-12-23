@@ -44,7 +44,10 @@
 #define SPU_OFF_NSPU        256u      /* PPU writes once, SPU reads at start */
 #define SPU_OFF_DONE        384u      /* SPU writes, PPU reads; +id*SPU_LINE */
 #define SPU_OFF_HB          (SPU_OFF_DONE + SPU_VTX_MAX_SPU * SPU_LINE)
-#define SPU_OFF_SLOTS       (SPU_OFF_HB   + SPU_VTX_MAX_SPU * SPU_LINE)
+/* An SPU with nothing to do writes a new number here and then sleeps until the
+ * PPU signals it. The PPU signals each number once. +id*SPU_LINE */
+#define SPU_OFF_SLEEP       (SPU_OFF_HB    + SPU_VTX_MAX_SPU * SPU_LINE)
+#define SPU_OFF_SLOTS       (SPU_OFF_SLEEP + SPU_VTX_MAX_SPU * SPU_LINE)
 
 /* kind */
 enum {

@@ -27,6 +27,7 @@ static inline vector float vld_u(const u32 *p)
 #include <string.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <rsx/rsx.h>
 #include <altivec.h>
@@ -2095,11 +2096,13 @@ static int draw_samples_texture(const GXState *g, u32 addr)
 }
 
 static void batch_flush(void);   /* draw batching, below */
+static void light_report_edge(void);
 
 void gx_render_frame_begin(void)
 {
     batch_flush();
     ftrace_frame_edge();
+    light_report_edge();
     /* Frame s_tex_frame's draws are all queued: fence them (see
      * tex_quarantine_reap), then reap what earlier fences released. */
     rsx_fence_emit(s_tex_frame + 1u);
@@ -2309,8 +2312,100 @@ static FpEntry *fragment_program_for_state(const GXState *g, u32 clock)
     return e;
 }
 
+/* One picture's lighting in words (debug/light.txt, gx_front.cpp): every kind
+ * of material the picture draws, once, with the lights it reads, its texture
+ * coordinates, its combiner and where its textures come from. */
+int g_light_report;                 /* 1 asked for, 2 this picture */
+static u64 s_lr_seen[96];
+static unsigned s_lr_n;
+
+static void light_say(const char *fmt, ...)
+{
+    char text[160];
+    va_list ap;
+    va_start(ap, fmt); vsnprintf(text, sizeof text, fmt, ap); va_end(ap);
+    LOG_INFO(LOG_CORE, "%s", text);
+}
+
+static void light_report_edge(void)
+{
+    if (g_light_report == 1) { g_light_report = 2; s_lr_n = 0; LOG_INFO(LOG_CORE, "LIGHT begin"); return; }
+    if (g_light_report == 2) {
+        unsigned i, n = 0;
+        g_light_report = 0;
+        LOG_INFO(LOG_CORE, "LIGHT end, %u materials", s_lr_n);
+        for (i = 0; i < EFB_COPY_TARGETS && n < 24; i++) {
+            const EfbCopyTarget *t = efb_copy_entry(i);
+            if (!t || !t->valid || t->width != 32 || t->height != 32) continue;
+            LOG_INFO(LOG_CORE, "LIGHT copy %u = %08x fmt %u", i, (unsigned)t->addr, (unsigned)t->fmt);
+            gx_render_dump_copy(i, light_say); n++;
+        }
+    }
+}
+
+static void light_report(const GXState *g)
+{
+    const u32 *x = g->xf.mem;
+    const BPState *bp = &g->bp;
+    const unsigned stages = bp_tev_stage_count(bp);
+    u64 h = xf_state_hash(g) * 31u + tev_state_hash(bp);
+    unsigned i, k, lm = 0;
+    h = h * 31u + bp->tex[bp->tev[0].tex_map & 7u].address;
+    for (i = 0; i < 4; i++) h = h * 31u + x[0x100Au + i];
+    for (i = 0; i < s_lr_n; i++) if (s_lr_seen[i] == h) return;
+    if (s_lr_n >= 96u) return;
+    s_lr_seen[s_lr_n++] = h;
+    LOG_INFO(LOG_CORE, "LMAT %u ortho=%u vcd=%08x/%08x mtx=%08x/%08x nchan=%u c0=%08x a0=%08x c1=%08x a1=%08x amb=%08x,%08x mat=%08x,%08x blend=%06x alpha=%06x",
+             s_lr_n, g->xf.projection_orthographic, g->parser.cp.vcd_lo, g->parser.cp.vcd_hi, x[0x1018], x[0x1019],
+             g->xf.num_colorchans, x[0x100E], x[0x1010], x[0x100F], x[0x1011],
+             x[0x100A], x[0x100B], x[0x100C], x[0x100D], bp->raw[0x41], bp->raw[0xF3]);
+    for (i = 0; i < g->xf.num_colorchans && i < 2u; i++) {
+        const u32 c = x[0x100E + i], a = x[0x1010 + i];
+        if (c & 2u) lm |= ((c >> 2) & 15u) | (((c >> 11) & 15u) << 4);
+        if (a & 2u) lm |= ((a >> 2) & 15u) | (((a >> 11) & 15u) << 4);
+    }
+    for (i = 0; i < 8u; i++)
+        if (lm >> i & 1u) {
+            f32 L[20];
+            xf_light_constants(&g->xf, i, L);
+            LOG_INFO(LOG_CORE, "  light %u col=%08x cos={%g %g %g} dist={%g %g %g} pos={%g %g %g} dir={%g %g %g}", i,
+                     x[0x603 + i * 16], L[4], L[5], L[6], L[8], L[9], L[10], L[12], L[13], L[14], L[16], L[17], L[18]);
+        }
+    if (lm) {
+        f32 N[12];
+        xf_normal_matrix(&g->xf, x[0x1018] & 0x3Fu, N);
+        LOG_INFO(LOG_CORE, "  nrm {%g %g %g} {%g %g %g} {%g %g %g}", N[0], N[1], N[2], N[4], N[5], N[6], N[8], N[9], N[10]);
+    }
+    for (i = 0; i < g->xf.num_texgens && i < 8u; i++) {
+        const u32 mi = x[i < 4u ? 0x1018 : 0x1019] >> (i < 4u ? 6u + 6u * i : 6u * (i - 4u)) & 0x3Fu;
+        const u32 *r = &x[(mi & 0x3Cu) * 4u];
+        f32 v[8];
+        for (k = 0; k < 8u; k++) { union { u32 u; f32 f; } c; c.u = r[k]; v[k] = c.f; }
+        LOG_INFO(LOG_CORE, "  texgen %u %08x post=%08x dual=%u row %u {%g %g %g %g} {%g %g %g %g}", i, x[0x1040 + i], x[0x1050 + i],
+                 x[0x1012] & 1u, (unsigned)mi, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    }
+    for (i = 0; i < stages && i < 16u; i++) {
+        const BPTevStage *s = &bp->tev[i];
+        const BPTexture *t = &bp->tex[s->tex_map & 7u];
+        const EfbCopyTarget *ct = s->tex_enable ? efb_copy_find(t->address, t->width, t->height, t->format) : NULL;
+        LOG_INFO(LOG_CORE, "  stage %u c=%06x a=%06x ras=%u k=%u,%u ind=%06x tex=%d coord=%u %08x %ux%u fmt=%u copy=%d", i,
+                 s->color_env, s->alpha_env, (unsigned)s->ras_channel, (unsigned)s->konst_color, (unsigned)s->konst_alpha,
+                 (unsigned)bp->tevind[i].raw, s->tex_enable ? (int)(s->tex_map & 7u) : -1, (unsigned)s->tex_coord,
+                 (unsigned)t->address, (unsigned)t->width, (unsigned)t->height, (unsigned)t->format, ct != NULL);
+    }
+    for (i = 0; i < 4u; i++)
+        LOG_INFO(LOG_CORE, "  reg%u {%g %g %g %g} k%u {%g %g %g %g}", i, bp->tev_reg[i][0], bp->tev_reg[i][1], bp->tev_reg[i][2], bp->tev_reg[i][3],
+                 i, bp->tev_konst[i][0], bp->tev_konst[i][1], bp->tev_konst[i][2], bp->tev_konst[i][3]);
+    if (bp->genmode.num_indstages)
+        for (i = 0; i < 3u; i++)
+            LOG_INFO(LOG_CORE, "  ind%u {%d %d %d} {%d %d %d} scale=%u map=%u", i, (int)bp->ind_mtx[i].m[0][0], (int)bp->ind_mtx[i].m[0][1],
+                     (int)bp->ind_mtx[i].m[0][2], (int)bp->ind_mtx[i].m[1][0], (int)bp->ind_mtx[i].m[1][1], (int)bp->ind_mtx[i].m[1][2],
+                     (unsigned)bp->ind_mtx[i].scale, (unsigned)bp->ind_stage[0].map);
+}
+
 static ShaderEntry *shaders_for_state_impl(const GXState *g)
 {
+    if (g_light_report == 2) light_report(g);
     static ShaderEntry pair;
     static int pair_valid;
     static u32 s_clock;

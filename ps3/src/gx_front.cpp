@@ -36,6 +36,9 @@ int mkw_renderer_stats(char*, unsigned);
 uint64_t mkw_renderer_frames(void);
 void dirty_mark(uint32_t, uint32_t);
 void spu_vtx_join(void);
+extern unsigned long long g_spu_join_ticks;
+extern uint64_t g_sg_count, g_sg_ticks[4];
+extern int g_light_report;
 void log_init(void);
 int32_t OS__DisableInterrupts_801a65ac();
 int32_t OS__RestoreInterrupts_801a65d4(int32_t);
@@ -154,8 +157,23 @@ void loadCp(uint8_t r, uint32_t v) {
     }
     s_sink->load_cp(s_sink->ctx, r, v);
 }
+uint64_t ticks() { uint64_t t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
+// Where the time of the slowest picture since the last line in the log went
+struct Slow { uint32_t whole, idle, spu, build, builds, drawing; } s_slow;
+uint64_t s_idle; unsigned s_over20, s_over30;
+void pictureDone() {
+    static uint64_t at, idle, spu, build, builds, drawn;
+    const uint64_t t = ticks(), b = g_sg_ticks[0] + g_sg_ticks[1] + g_sg_ticks[2] + g_sg_ticks[3], w = t - at;
+    if (at && w < 79800000u * 2ull) {
+        if (w > 79800u * 20) s_over20++;
+        if (w > 79800u * 30) s_over30++;
+        if (w > s_slow.whole) s_slow = {uint32_t(w), uint32_t(s_idle - idle), uint32_t(g_spu_join_ticks - spu), uint32_t(b - build), uint32_t(g_sg_count - builds), uint32_t(s_draws - drawn)};
+    }
+    at = t; idle = s_idle; spu = g_spu_join_ticks; build = b; builds = g_sg_count; drawn = s_draws;
+}
 void loadBp(uint32_t w) {
     s_sink->load_bp(s_sink->ctx, w);
+    if (w >> 24 == 0x52 && (w & 0x4000)) pictureDone();
     switch (w >> 24) {
         case 0x45: if (w & 2) { spu_vtx_join(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
         case 0x47: case 0x48:
@@ -238,7 +256,6 @@ void systemEvent(u64 status, u64, void*) {
     if (status == SYSUTIL_MENU_OPEN) s_menu = true;
     if (status == SYSUTIL_MENU_CLOSE) s_menu = false;
 }
-uint64_t ticks() { uint64_t t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
 void housekeeping() {
     static uint64_t last, report; static uint64_t shown;
     const uint64_t t = ticks();
@@ -248,6 +265,11 @@ void housekeeping() {
     const uint64_t frames = mkw_renderer_frames(); static char text[4096];
     ps3_log("[gx] %.1f pictures a second, %llu drawn, %llu lists, %llu unknown, %llu waits for room, %u gaps in the sound\n", report ? double(frames - shown) * 79800000.0 / double(t - report) : 0.0,
         (unsigned long long)s_draws, (unsigned long long)s_lists, (unsigned long long)s_unknown, (unsigned long long)s_stalls, unsigned(ps3_sound_gaps()));
+    const auto ms = [](uint32_t v) { return double(v) / 79800.0; };
+    ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
+        ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);
+    s_slow = {}; s_over20 = s_over30 = 0;
+    if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
     static unsigned reports;
     if (reports++ < 6 || reports % 30 == 0) { mkw_renderer_stats(text, sizeof text); ps3_log("%s\n", text); }
     report = t; shown = frames;
@@ -274,7 +296,7 @@ void* thread(void*) {
             }
             at += used; s_read.store(at, std::memory_order_release);
         }
-        if (!used) s_work.wait(2000, [&] { return s_written.load(std::memory_order_acquire) == to; });
+        if (!used) { const uint64_t t = ticks(); s_work.wait(2000, [&] { return s_written.load(std::memory_order_acquire) == to; }); s_idle += ticks() - t; }
     }
 }
 }

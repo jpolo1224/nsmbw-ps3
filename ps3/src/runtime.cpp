@@ -198,6 +198,7 @@ const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint3
     static TranslatedFunctionInfo ring[16]; static unsigned n;  // looked at at once, never kept
     TranslatedFunctionInfo& r = ring[n++ % 16];
     r = {}; r.address = a;
+    r.rawCpuInvoker = [](CpuContext*) { ps3_fatal("a function of the game was called through the port's table"); };  // the port asks whether there is one, and calls through InvokeIndirectCpu
     return &r;
 }
 

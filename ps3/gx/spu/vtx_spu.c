@@ -32,6 +32,8 @@ static uint32_t skin_buf[SPU_SKIN_U32S] __attribute__((aligned(128)));
 
 static uint64_t g_ring;
 
+#define SPIN_TICKS 4000u     /* 50 us without work, then sleep */
+
 /* ---------------- self-measurement ----------------------------------
  *
  * The PPU could see only that it waited; it could not see what for. The SPU
@@ -827,7 +829,7 @@ static void run_job(const SpuVtxJob *j)
 
 int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
-    uint32_t next;
+    uint32_t next, sleeps = 0, idle_from;
     (void)arg3; (void)arg4;
     g_ring = arg1;                     /* sysSpuThreadArgument.arg0 */
     g_id   = (uint32_t)arg2;           /* consumer index, 0..nspu-1        */
@@ -855,6 +857,7 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
     publish(SPU_OFF_DONE + g_id * SPU_LINE, next);
     publish(SPU_OFF_HB   + g_id * SPU_LINE, 0xC0DE0001u);
 
+    idle_from = dec_now();
     for (;;) {
         uint32_t t_poll = dec_now();
         fetch_hdr();
@@ -862,7 +865,22 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
         /* Unsigned compare, so a HEAD that has not yet reached my next slot
          * means idle. HEAD only grows. */
         if ((int32_t)(HDR_U32(SPU_OFF_HEAD) - next) <= 0) {
-            st_poll += dec_since(t_poll); continue;
+            st_poll += dec_since(t_poll);
+            if (dec_since(idle_from) < SPIN_TICKS) continue;
+            /* Say so, make sure the PPU can see it, look once more, sleep.
+             * The PPU stores HEAD, syncs and then reads the number, so one of
+             * the two always sees the other. A signal that comes after the
+             * second look found work only costs one extra look later. */
+            *(uint32_t *)line_out = ++sleeps;
+            dma_put(line_out, g_ring + SPU_OFF_SLEEP + g_id * SPU_LINE, SPU_LINE, TAG_OUT);
+            mfc_sync(TAG_OUT);
+            dma_wait(TAG_OUT);
+            spu_dsync();
+            fetch_hdr();
+            if (!HDR_U32(SPU_OFF_QUIT) && (int32_t)(HDR_U32(SPU_OFF_HEAD) - next) <= 0)
+                (void)spu_read_signal1();
+            idle_from = dec_now();
+            continue;
         }
         st_poll += dec_since(t_poll);
 
@@ -883,6 +901,7 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
          * and must not become part of what it is measuring. */
         st_jobs++; st_total++;
         if (st_jobs >= 256u) publish_stats();
+        idle_from = dec_now();
     }
     publish(SPU_OFF_HB + g_id * SPU_LINE, 0xC0DEDEADu);
     spu_thread_exit(0);
