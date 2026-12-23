@@ -37,5 +37,5 @@ patch("runtime/src/hle/storage/dvd.cpp", os.path.join(port, "runtime/src/hle/sto
 patch("runtime/src/hle/exi.cpp", os.path.join(port, "runtime/src/hle/exi.cpp"),
     ("std::memset(MKW_FLAT_GUEST_BASE + mar, 0, length);", "if (uint8_t* p = MemoryInline::GetPointerFast(mar | 0x80000000u, length)) std::memset(p, 0, length);"))
 # The files that come with the port lie next to the program
-patch("runtime/include/runtime_config.h", os.path.join(port, "runtime/include/runtime_config.h"),
+patch("runtime/include/runtime_config.h", "runtime_config.h",
     ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"))
