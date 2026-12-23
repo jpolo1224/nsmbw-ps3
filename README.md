@@ -13,6 +13,7 @@ This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC ve
 - **Up to 1080p,** in 16:9 or 4:3. Change the resolution while you play.
 - **HD texture packs.** The game converts them to the PS3's own texture format and keeps the result.
 - **Motion controls.** Tilt the controller to steer lifts and platforms, or use the right stick.
+- **Rumble,** just like the Wii Remote.
 - **Copy files from USB.** Your game and texture packs are found on a USB drive. No file manager or FTP needed.
 - **An options menu inside the game.** Change any button, set each volume, and turn on extras such as infinite lives, unlimited time, a death counter or a level timer.
 
