@@ -326,11 +326,11 @@ out:
     return size_t(p - start);
 }
 
-volatile bool s_menu = false;
+volatile bool s_menu = false; uint32_t s_menuFlips; extern "C" uint32_t rsx_flips_shown(void);
 void systemEvent(u64 status, u64, void*) {
     if (status == SYSUTIL_EXIT_GAME) { ps3_log("[ps3] closed by the player\n"); _exit(0); }
-    if (status == SYSUTIL_MENU_OPEN) { s_menu = true; ps3_log("[ps3] the PS button's menu opens\n"); }
-    if (status == SYSUTIL_MENU_CLOSE) { s_menu = false; ps3_log("[ps3] the PS button's menu closes, %u flips were never told of\n", unsigned(g_flips_lost)); }
+    if (status == SYSUTIL_MENU_OPEN) { s_menu = true; s_menuFlips = rsx_flips_shown(); ps3_log("[ps3] the PS button's menu opens\n"); }
+    if (status == SYSUTIL_MENU_CLOSE) { s_menu = false; ps3_log("[ps3] the PS button's menu closes, %u pictures shown under it, %u flips were never told of\n", unsigned(rsx_flips_shown() - s_menuFlips), unsigned(g_flips_lost)); }
 }
 void housekeeping() {
     static uint64_t last, report; static uint64_t shown;
@@ -339,7 +339,7 @@ void housekeeping() {
     last = t; sysUtilCheckCallback();
     {   // debug/ps_menu.txt: as if the PS button's menu were open for six seconds out of every twenty, holding the screen
         static int test = -1; static uint64_t from; if (test < 0) { FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/ps_menu.txt", "r"); test = 0; if (f) { if (std::fscanf(f, "%d", &test) != 1) test = 1; std::fclose(f); } from = t; }
-        if (test) { const bool open = (t - from) / 79800000u % 20 >= 14; if (open != s_menu) { ps3_log("[ps3] the test menu %s, %u flips were never told of\n", open ? "opens" : "closes", unsigned(g_flips_lost)); s_menu = open; rsx_hold_flips = open ? test : 0; } }
+        if (test) { const bool open = (t - from) / 79800000u % 20 >= 14; if (open != s_menu) { ps3_log("[ps3] the test menu %s, %u pictures shown, %u flips were never told of\n", open ? "opens" : "closes", unsigned(rsx_flips_shown()), unsigned(g_flips_lost)); s_menu = open; rsx_hold_flips = open ? test : 0; } }
     }
     if (t - report < 79800000ull * 10) return;
     const uint64_t frames = mkw_renderer_frames(); static char text[4096];

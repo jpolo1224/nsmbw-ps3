@@ -188,14 +188,16 @@ static void flip_done(void)
     if (s_vblank_irqs != s_flip_issued_at && !s_late_old) flip_next();
 }
 
-volatile int rsx_hold_flips; static volatile int s_held_done; volatile u32 g_flips_lost;     /* the first two only for debug/ps_menu.txt */
+volatile int rsx_hold_flips; static volatile int s_held_done; volatile u32 g_flips_lost;     /* the first two only for debug/ps_menu.txt; 3: the menu is up, and nothing is held */
 static void rsx_flip_handler(const u32 head)
 {
     (void)head;
-    if (rsx_hold_flips) { s_held_done = rsx_hold_flips == 1; return; }     /* 2: it is never told of */
+    if (rsx_hold_flips && rsx_hold_flips != 3) { s_held_done = rsx_hold_flips == 1; return; }     /* 2: it is never told of */
     if (s_late_flips) { s_late_done = 1u; return; }
     flip_done();
 }
+
+u32 rsx_flips_shown(void) { return (u32)s_flip_irqs; }
 
 static void rsx_vblank_handler(const u32 head)
 {

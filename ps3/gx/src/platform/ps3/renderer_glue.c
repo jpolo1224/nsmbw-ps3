@@ -254,8 +254,8 @@ static void frame_done(void *ctx)
     (void)ctx;
     s_frames++;
     g_draw_frame_base = g_gx_render.draws;
-    if (rsx_xmb_menu_open())
-        return;   /* the XMB owns the screen while its in-game menu is up */
+    /* No stop here for the PS button's menu: the system draws it over each new
+     * picture, so without new ones the menu stands still and cannot be left. */
     if (s_shot_request) {
         s_shot_request = 0;
         rsx_wait_idle();
