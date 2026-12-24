@@ -194,12 +194,15 @@ void packs() {
 bool import_files() {
     while (kind(DISC) != GOOD) {
         std::string from; bool image = false; Kind k = kind(DISC);
-        for (const std::string& d : drives()) { int left = 300; const Kind n = search(d, 4, left, &from, &image); if (n != NONE) k = n; if (n == GOOD) break; }
+        const std::vector<std::string> all = drives();
+        // near the top of the drive first: it may hold whole PS3 games too, with more folders than are looked into
+        for (int depth = 0; depth <= 4 && k != GOOD; depth++) for (const std::string& d : all) { int left = 1500; const Kind n = search(d, depth, left, &from, &image); if (n != NONE) k = n; if (n == GOOD) break; }
         if (k == GOOD) { if (copyGame(from)) continue; }
         else ps3_log("[import] no game (%d%s)\n", int(k), image ? ", but a disc image" : "");
         const char* const why = k == GOOD ? "Try to copy the game again?"
             : k == OTHER ? "This is another version of New Super Mario Bros. Wii. The game needs the US version, revision 2.\n\nLook again?"
             : image ? "This disc image has to be extracted first.\n\nIn Dolphin on a computer: right-click the game, Properties, Filesystem, then right-click the disc and extract all of it. Copy that folder to the USB drive.\n\nLook again?"
+            : all.empty() ? "No USB drive was found.\n\nThe PS3 only reads drives formatted as FAT32. Copy the folder with your own New Super Mario Bros. Wii disc (US version, revision 2, extracted with Dolphin) to one and plug it in.\n\nLook again?"
             : "The game's files were not found.\n\nExtract your own New Super Mario Bros. Wii disc (US version, revision 2) with Dolphin on a computer, copy that folder to a USB drive and plug it in.\n\nLook again?";
         if (!ask(why, true)) return false;
     }
