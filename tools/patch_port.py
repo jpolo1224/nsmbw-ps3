@@ -45,8 +45,11 @@ patch("runtime/include/runtime_config.h", "runtime_config.h",
     ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"))
 # The game's 60 a second follow the television's, so that every refresh has a picture
 patch("runtime/src/hle/vi.cpp", os.path.join(port, "runtime/src/hle/vi.cpp"),
-    ("bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n", "extern \"C\" double rsx_display_hz(void);\nbool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n"),
-    ("            const auto gapIntervals = (now", "            if (const double hz = rsx_display_hz(); hz > 0.0 && g_vi.tvFormat != 1) g_vi.retraceInterval = std::chrono::nanoseconds{int64_t(1.0e9 / hz)};\n            const auto gapIntervals = (now"))
+    ("bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n", "extern \"C\" double rsx_display_hz(void);\nextern \"C\" void ps3_gx_idle(unsigned us);\nbool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n"),
+    ("            const auto gapIntervals = (now", "            if (const double hz = rsx_display_hz(); hz > 0.0 && g_vi.tvFormat != 1) g_vi.retraceInterval = std::chrono::nanoseconds{int64_t(1.0e9 / hz)};\n            const auto gapIntervals = (now"),
+    # while nothing runs, the game sleeps until the drawing is done or something else is due, instead of looking once a millisecond
+    ("    const bool retraceIsNext = retraceDeadline <= now + 1ms;\n    SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,\n                        kFinalSpinWindow);\n",
+     "    ps3_gx_idle(unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::min<Clock::duration>(retraceDeadline - now, 1ms)).count()));\n"))
 
 # The port's menu. Its pictures and fonts stay as they are on the disc (overlay.cpp colors them while they are drawn),
 # and are read in one go. Nothing may ask for a setting before main() has said where the settings are

@@ -3,6 +3,7 @@
 // After gx_hw.cpp of mkwps3 by rooklz (https://github.com/rooklz/mkwps3), GPL-3.0.
 #include "nsmbw_va.h"
 #include "abi_bridge.h"
+#include "game_image.h"
 #include "gx_front.h"
 #include "overlay.h"
 #include "hle_stubs.h"
@@ -74,7 +75,7 @@ struct Bell {
         if (still()) { lv2syscall2(92, id, us); }
         waiting.store(false);
     }
-} s_work;
+} s_work, s_done;  // for the graphics thread, for the game
 
 // ---- the registers, at their offsets from 0xCC000000
 constexpr uint32_t CP_STATUS = 0, CP_CONTROL = 2, CP_CLEAR = 4, PE_INTERRUPT = 0x100A, PE_TOKEN = 0x100E, PI_BASE = 0x300C, PI_END = 0x3010, PI_WPTR = 0x3014;
@@ -130,6 +131,7 @@ void toList(const uint8_t* p, uint32_t n) {
 const GxSink* s_sink;
 std::atomic<uint32_t> s_finish{0}, s_token{0};
 uint32_t s_finishSeen = 0, s_tokenSeen = 0;
+uint64_t s_gameDraw = 0, s_gameRefresh = 0, s_gamePictures = 0;  // the game's side: waiting for the drawing, for the refresh
 uint32_t s_vcdLo, s_vcdHi, s_vatA[8], s_vatB[8], s_vatC[8], s_size[8];
 uint8_t s_sizeKnown;
 uint64_t s_draws, s_lists, s_unknown;
@@ -185,7 +187,8 @@ uint32_t s_skipBp[8] = {};  // the registers from 0x49 on, for a copy
 // makes textures by drawing (light, coins); one picture without them only leaves those as they were. That holds as long
 // as every picture makes the same ones, so nothing is left out until this has been so for a while. And it only helps
 // where the drawing is what takes long, not the game.
-struct { bool now; unsigned row, same; int64_t late; uint32_t copies, wereCopies, hash, wasHash[2]; uint64_t at, idle, count; bool slow; } s_skip;
+struct { bool now; unsigned row, same; int64_t late; uint32_t copies, wereCopies, hash, wasHash[2]; uint64_t at, idle, flip, count; bool slow; } s_skip;
+unsigned s_slowerDrawing = 0, s_slowerGame = 0;
 void skipCopy(uint32_t w) {
     const uint32_t* const b = s_skipBp;  // where from, how large, where to
     for (const uint32_t v : {b[0x49 - 0x49], b[0x4A - 0x49], b[0x4B - 0x49], b[0x4D - 0x49], w}) s_skip.hash = (s_skip.hash ^ v) * 16777619u;
@@ -193,12 +196,21 @@ void skipCopy(uint32_t w) {
 }
 void skipPicture() {
     // for trying this out where everything is fast: the file holds how many milliseconds each picture shall take longer
-    static const unsigned slower = [] { unsigned n = 0; if (FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/slower.txt", "r")) { if (std::fscanf(f, "%u", &n) != 1 || n > 100) n = 0; std::fclose(f); ps3_log("[gx] every picture takes %u ms longer, as asked\n", n); } return n; }();
-    if (slower && !s_skip.now) usleep(slower * 1000);
+    // (tenths of them), and the second number how many more the game itself takes
+    static bool asked = false;
+    if (!asked) {
+        asked = true;
+        if (FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/slower.txt", "r")) {
+            unsigned a = 0, b = 0; std::fscanf(f, "%u %u", &a, &b); std::fclose(f);
+            if (a > 1000) a = 0; if (b > 1000) b = 0;
+            s_slowerDrawing = a; s_slowerGame = b; ps3_log("[gx] every picture takes %u tenths of a ms longer to draw and %u to make, as asked\n", a, b);
+        }
+    }
+    if (s_slowerDrawing && !s_skip.now) usleep(s_slowerDrawing * 100);
     const uint64_t t = ticks(); const double hz = rsx_display_hz();
     const int64_t refresh = int64_t(79800000.0 / (hz > 0.0 ? hz : 59.94)), took = int64_t(t - s_skip.at);
-    if (!s_skip.now) s_skip.slow = took - int64_t(s_idle - s_skip.idle) > refresh * 9 / 10;
-    s_skip.at = t; s_skip.idle = s_idle;
+    if (!s_skip.now) s_skip.slow = took - int64_t(s_idle - s_skip.idle) - int64_t(g_flip_wait_ticks - s_skip.flip) > refresh * 9 / 10;
+    s_skip.at = t; s_skip.idle = s_idle; s_skip.flip = g_flip_wait_ticks;
     s_skip.same = (s_skip.hash == s_skip.wasHash[0] || s_skip.hash == s_skip.wasHash[1]) && s_skip.copies == s_skip.wereCopies ? s_skip.same + 1 : 0;
     s_skip.wasHash[1] = s_skip.wasHash[0]; s_skip.wasHash[0] = s_skip.hash; s_skip.wereCopies = s_skip.copies; s_skip.hash = 0; s_skip.copies = 0;
     s_skip.late += took - refresh;
@@ -210,22 +222,32 @@ void skipPicture() {
 }
 uint64_t s_gameJoin;
 void joinForGame() { const unsigned long long t = g_spu_join_ticks; spu_vtx_join(); s_gameJoin += g_spu_join_ticks - t; }
+// A finished picture goes to the screen with the next command after it, or once there is none. What follows it in the stream
+// is the game asking whether all is done, and it need not wait for the screen: nothing is read from its memory any more.
+uint32_t s_later = 0;
+void showNow() {
+    const uint32_t w = s_later; s_later = 0;
+    if (!s_skip.now) { overlay_play(); s_sink->load_bp(s_sink->ctx, w); }
+    pictureDone(); skipPicture();
+}
+inline void before() { if (s_later) showNow(); }
+void finished() { joinForGame(); s_finish.fetch_add(1, std::memory_order_release); s_done.ring(); }
 void loadBp(uint32_t w) {
+    if (s_later) { if (w == 0x45000002u) { finished(); showNow(); s_sink->load_bp(s_sink->ctx, w); return; } showNow(); }
     if (w >> 24 >= 0x49 && w >> 24 < 0x51) s_skipBp[(w >> 24) - 0x49] = w;
     if (w >> 24 == 0x52) {
-        const bool shown = w & 0x4000;
-        if (!shown) skipCopy(w);
-        if (!s_skip.now) { if (shown) overlay_play(); s_sink->load_bp(s_sink->ctx, w); }
-        if (shown) { pictureDone(); skipPicture(); }
+        if (w & 0x4000) { s_later = w; return; }
+        skipCopy(w);
+        if (!s_skip.now) s_sink->load_bp(s_sink->ctx, w);
         return;
     }
     s_sink->load_bp(s_sink->ctx, w);
     switch (w >> 24) {
-        case 0x45: if (w & 2) { joinForGame(); s_finish.fetch_add(1, std::memory_order_release); } break;  // the game may change its corners now
+        case 0x45: if (w & 2) finished(); break;  // the game may change its corners now
         case 0x47: case 0x48:
             if (w >> 24 == 0x48) joinForGame();
             __atomic_store_n(reinterpret_cast<uint16_t*>(s_reg + PE_TOKEN), uint16_t(w), __ATOMIC_RELEASE);
-            if (w >> 24 == 0x48) s_token.fetch_add(1, std::memory_order_release);
+            if (w >> 24 == 0x48) { s_token.fetch_add(1, std::memory_order_release); s_done.ring(); }
             break;
     }
 }
@@ -240,6 +262,7 @@ size_t parse(const uint8_t* const start, size_t n, bool list) {
         const uint8_t op = *p;
         if (op >= 0x80 && op < 0xC0) {
             if (have < 3) break;
+            before();
             const unsigned vat = op & 7; const uint32_t count = rd<uint16_t>(p + 1), size = vertexSize(vat);
             const size_t total = 3 + size_t(count) * size;
             if (!size && count) { s_unknown++; p += 3; continue; }
@@ -260,23 +283,26 @@ size_t parse(const uint8_t* const start, size_t n, bool list) {
         }
         switch (op) {
             case 0x00: case 0x44: case 0x48: p++; continue;
-            case 0x08: if (have < 6) goto out; loadCp(p[1], rd<uint32_t>(p + 2)); p += 6; continue;
+            case 0x08: if (have < 6) goto out; before(); loadCp(p[1], rd<uint32_t>(p + 2)); p += 6; continue;
             case 0x10: {
                 if (have < 5) goto out;
                 const uint32_t head = rd<uint32_t>(p + 1); const unsigned count = (head >> 16 & 15) + 1;
                 if (have < 5 + count * 4) goto out;
+                before();
                 uint32_t v[16]; std::memcpy(v, p + 5, count * 4);
                 s_sink->load_xf(s_sink->ctx, uint16_t(head), v, count);
                 p += 5 + count * 4; continue;
             }
             case 0x20: case 0x28: case 0x30: case 0x38: {
                 if (have < 5) goto out;
+                before();
                 const uint32_t w = rd<uint32_t>(p + 1);
                 s_sink->load_index(s_sink->ctx, op, uint16_t(w >> 16), uint16_t(w & 0xFFF), uint8_t((w >> 12 & 15) + 1));
                 p += 5; continue;
             }
             case 0x40: {
                 if (have < 9) goto out;
+                before();
                 const uint32_t a = rd<uint32_t>(p + 1) | 0x80000000u, size = rd<uint32_t>(p + 5);
                 p += 9;
                 if (list) { s_unknown++; continue; }
@@ -333,6 +359,12 @@ void housekeeping() {
         std::memcpy(kept, k, sizeof kept);
         std::memcpy(was, now, sizeof was); n0 = frames;
     }
+    {
+        static uint64_t was[4]; const uint64_t now[4] = {t, s_gameDraw, s_gameRefresh, s_gamePictures}; const double n = double(now[3] - was[3]);
+        if (was[0] && n > 0) { const double all = ms(1) * double(now[0] - was[0]) / n, draw = ms(1) * double(now[1] - was[1]) / n, refresh = ms(1) * double(now[2] - was[2]) / n;
+            ps3_log("[gx] the game's side: %.1f pictures a second; for each %.1f ms at work, %.1f waiting for the drawing, %.1f for the refresh\n", 1000.0 / all, all - draw - refresh, draw, refresh); }
+        std::memcpy(was, now, sizeof was);
+    }
     { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
     s_slow = {}; s_over20 = s_over30 = 0;
     if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
@@ -362,6 +394,7 @@ void* thread(void*) {
             }
             at += used; s_read.store(at, std::memory_order_release);
         }
+        if (!used && s_later) { showNow(); continue; }
         if (!used) { const uint64_t t = ticks(); rsx_ring_release(); s_work.wait(2000, [&] { return s_written.load(std::memory_order_acquire) == to; }); s_idle += ticks() - t; }
     }
 }
@@ -373,7 +406,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t a, uint32_t n) { dirty_mark(a,
 
 namespace gx {
 void start() {
-    s_work.make(); setReg<uint16_t>(CP_STATUS, 0x000C); s_sink = mkw_renderer_sink(); s_up = true;
+    s_work.make(); s_done.make(); setReg<uint16_t>(CP_STATUS, 0x000C); s_sink = mkw_renderer_sink(); s_up = true;
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
     pthread_t t; if (pthread_create(&t, &a, thread, nullptr)) ps3_fatal("cannot start the graphics thread");
 }
@@ -407,8 +440,30 @@ static void interrupt(CpuContext* c, uint32_t number, uint32_t function) {
     OS__RestoreInterrupts_801a65d4(level);
     c->gpr[3] = r3; c->gpr[4] = r4;
 }
+// The game (EGG::AsyncDisplay) sleeps until the next refresh after every picture, before it copies it, so one a little too late
+// costs a whole refresh. It also counts the pictures not shown yet and waits until there is room, which alone keeps it at one
+// for each refresh and evens out early and late ones. So the flag that asks for the sleep is taken away.
+static void pace() {
+    const uint32_t d = Memory::Read32(game::SDA - 18472u);
+    if (!Memory::Contains(d, 176) || Memory::Read32(d + 152)) return;  // 152: another way of counting, which this game does not use
+    const uint8_t flags = Memory::Read8(d);
+    if (flags & 2) Memory::Write8(d, uint8_t(flags & ~2));
+    static uint32_t was; const uint32_t at = Memory::Read32(d + 16);
+    if (at == was) return;
+    was = at; s_gamePictures++;
+    if (s_slowerGame) { const uint64_t t = ticks(); while (ticks() - t < s_slowerGame * 7980ull) {} }
+}
+void idle(unsigned us) {
+    if (us < 20) return;
+    if (!s_up) { usleep(us); return; }
+    const bool drawing = !Memory::Read8(game::SDA - 19872u);  // GXDrawDone's flag
+    const uint64_t t = ticks();
+    s_done.wait(us, [] { return s_finish.load(std::memory_order_acquire) == s_finishSeen && s_token.load(std::memory_order_acquire) == s_tokenSeen; });
+    (drawing ? s_gameDraw : s_gameRefresh) += ticks() - t;
+}
 void service(CpuContext* c) {
     if (!s_up || !c) return;
+    pace();
     if (s_rung != s_written.load(std::memory_order_relaxed)) publish();
     if (!OS_HLE_InterruptsEnabled()) return;
     const uint32_t finish = s_finish.load(std::memory_order_acquire);
@@ -423,6 +478,7 @@ void service(CpuContext* c) {
     }
 }
 }
+extern "C" void ps3_gx_idle(unsigned us) { gx::idle(us); }
 extern "C" void ps3_gx_flush() { ps3_drain_fifo(); gx::flush(); }
 extern "C" void ps3_gx_service(CpuContext* c) { ps3_drain_fifo(); gx::service(c); }
 extern "C" {
