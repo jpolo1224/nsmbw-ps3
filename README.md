@@ -10,7 +10,7 @@ This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC ve
 
 - **The whole game, natively.** The Wii and the PS3 both have PowerPC processors, so the game's own code runs directly on the console.
 - **One to four players** on one screen.
-- **Up to 1080p,** in 16:9 or 4:3. Change the resolution while you play.
+- **Up to 1080p,** in 16:9 or 4:3. Change the resolution while you play. 720p is best on a PS3.
 - **HD texture packs.** The game converts them to the PS3's own texture format and keeps the result.
 - **Motion controls.** Tilt the controller to steer lifts and platforms, or use the right stick.
 - **Rumble,** just like the Wii Remote.

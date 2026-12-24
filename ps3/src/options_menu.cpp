@@ -83,7 +83,7 @@ std::vector<Row> BuildRows(int tab) {
     case kGraphics: {
         static constexpr int heights[] = {480, 720, 1080};
         const int now = settings_height();
-        rows.push_back({T("Resolution"), Kind::Picker, {"480p", "720p", "1080p"}, now == 480 ? 0 : now == 720 ? 1 : 2, [](int v) { settings_set_height(heights[v]); }, ""});
+        rows.push_back({T("Resolution"), Kind::Picker, {"480p", "720p", "1080p"}, now == 480 ? 0 : now == 720 ? 1 : 2, [](int v) { settings_set_height(heights[v]); }, now == 1080 ? T("1080p asks the most of the console. 720p is the lighter choice") : ""});
         rows.push_back({T("Aspect ratio"), Kind::Picker, {"16:9", "4:3"}, settings_four_three(), [](int v) { settings_set_four_three(v != 0); }, T("Applies after a restart")});
         rows.push_back({T("Copy filter"), Kind::Toggle, {}, settings_soft(), [](int v) { settings_set_soft(v != 0); }, T("On: the softer picture of a Wii")});
         if (hd_have()) toggle("HD textures", settings::TextureReplacements(), settings::SetTextureReplacements);
