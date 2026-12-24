@@ -9,6 +9,7 @@
 //  - r2 is free: what the game reached with it is as near to r13. It is our one spare register.
 #include "lift.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 using namespace std;
 typedef uint32_t u32;
@@ -177,7 +178,7 @@ void Lift::run() {
         auto single = [&](int d) { if (live[k] >> d & 1) { E(stfd(d, ctx::PS1 + 8 * d)); note("second half filled"); } };
         // floats go to the graphics fifo as whole numbers: it is packed, and a PS3 stops at a float that is not at a multiple of 4
         auto floats = [&](int n) { E(st(31, ctx::SPILL + 8)); E(Df(32, 2, 13, ctx::FIFO)); for (int q = 0; q < n; q++) { E(Df(32, 31, 13, ctx::SPILL + 4 * q)); E(Df(36, 31, 2, 4 * q)); }
-            E(ld(31, ctx::SPILL + 8)); E(Df(14, 2, 2, 4 * n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); };
+            E(ld(31, ctx::SPILL + 8)); E(Df(14, 2, 2, 4 * n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo floats"); };
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
         // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
         auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
@@ -399,10 +400,20 @@ void Lift::run() {
         for (int k = 0; k < N; k++) if (entry[k]) { st0[k] = none; seen[k] = 1; work.push_back(k); }
     }
     // ---- the code
+    // LIFT_COUNT=1: the code counts how often it does what a PS3 is slow at (ps3/src/gx_front.cpp puts it in the log)
+    static const char* const kinds[] = {"", "graphics fifo", "graphics fifo floats", "pair calculated", "pair loaded or stored", "second half filled", "jump looked up", "whole float kept", "our function", "address cleared", "address of two registers", "carry", "estimate"};
+    const bool counting = getenv("LIFT_COUNT") != nullptr;
+    auto add = [&](int slot, int n) { const int o = ctx::BASE + 0x600 + 4 * slot; buf.push_back({Df(32, 2, 13, o), 0, 0}); buf.push_back({Df(14, 2, 2, n), 0, 0}); buf.push_back({Df(36, 2, 13, o), 0, 0}); };
     emit = true; State s = none;
     for (int k = 0; k < N; k++) {
         if (ins[k].leader) s = seen[k] ? st0[k] : none;
-        buf.clear(); step(s, k); D i(ins[k].w);
+        buf.clear(); const auto before = counting ? count : std::map<std::string, int>(); step(s, k); D i(ins[k].w);
+        if (counting) {
+            auto made = move(buf); buf.clear();
+            if (ins[k].leader) { int n = 1; while (k + n < N && !ins[k + n].leader && n < 4000) n++; add(0, n); }
+            for (int q = 1; q < int(sizeof kinds / sizeof *kinds); q++) { auto a = count.find(kinds[q]); auto b = before.find(kinds[q]); int n = (a == count.end() ? 0 : a->second) - (b == before.end() ? 0 : b->second); if (n > 0) add(q, n); }
+            buf.insert(buf.end(), made.begin(), made.end());
+        }
         if ((i.op == 16 || i.op == 18 || (i.op == 19 && (i.x == 16 || i.x == 528))) && ins[k].w & 1) { s.clean &= KEEP; s.strict &= KEEP; s.known &= KEEP; s.near &= KEEP; }
         ins[k].first = u32(ops.size()); ins[k].n = uint16_t(buf.size()); ops.insert(ops.end(), buf.begin(), buf.end());
     }
