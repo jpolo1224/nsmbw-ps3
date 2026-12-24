@@ -10,7 +10,6 @@
 #include <io/pad.h>
 #include <cstdio>
 
-extern "C" int rsx_xmb_menu_open(void);
 uint32_t g_ps3Scene;  // for the PC port's menus and counters: 3 the map, 5 a course
 
 namespace {
@@ -80,7 +79,7 @@ void update() {
     if (!s_started) { s_started = true; ps3_log("[pad] controllers: %x\n", ioPadInit(7)); readSet(); }
     static padInfo info; static padData now;
     if (ioPadGetInfo(&info)) return;
-    const bool taken = (info.info & 1) || rsx_xmb_menu_open();  // the PS button's menu is open
+    const bool taken = info.info & 1;  // the system has the buttons: the PS button's menu is open
     int n = 0;
     for (int i = 0; i < PADS; i++) {
         Pad& p = s_pad[i]; const bool here = info.status[i] & 1;

@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 uint32_t ps3_sound_gaps();
-extern "C" volatile int rsx_hold_flips;
+extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost;
 extern "C" {
 void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one, uint32_t* odd);
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
@@ -329,8 +329,8 @@ out:
 volatile bool s_menu = false;
 void systemEvent(u64 status, u64, void*) {
     if (status == SYSUTIL_EXIT_GAME) { ps3_log("[ps3] closed by the player\n"); _exit(0); }
-    if (status == SYSUTIL_MENU_OPEN) s_menu = true;
-    if (status == SYSUTIL_MENU_CLOSE) s_menu = false;
+    if (status == SYSUTIL_MENU_OPEN) { s_menu = true; ps3_log("[ps3] the PS button's menu opens\n"); }
+    if (status == SYSUTIL_MENU_CLOSE) { s_menu = false; ps3_log("[ps3] the PS button's menu closes, %u flips were never told of\n", unsigned(g_flips_lost)); }
 }
 void housekeeping() {
     static uint64_t last, report; static uint64_t shown;
@@ -338,8 +338,8 @@ void housekeeping() {
     if (t - last < 79800000u / 60) return;
     last = t; sysUtilCheckCallback();
     {   // debug/ps_menu.txt: as if the PS button's menu were open for six seconds out of every twenty, holding the screen
-        static int test = -1; static uint64_t from; if (test < 0) { FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/ps_menu.txt", "r"); test = f != nullptr; if (f) std::fclose(f); from = t; }
-        if (test) { const bool open = (t - from) / 79800000u % 20 >= 14; if (open != s_menu) { ps3_log("[ps3] the test menu %s\n", open ? "opens" : "closes"); s_menu = open; rsx_hold_flips = open; } }
+        static int test = -1; static uint64_t from; if (test < 0) { FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/ps_menu.txt", "r"); test = 0; if (f) { if (std::fscanf(f, "%d", &test) != 1) test = 1; std::fclose(f); } from = t; }
+        if (test) { const bool open = (t - from) / 79800000u % 20 >= 14; if (open != s_menu) { ps3_log("[ps3] the test menu %s, %u flips were never told of\n", open ? "opens" : "closes", unsigned(g_flips_lost)); s_menu = open; rsx_hold_flips = open ? test : 0; } }
     }
     if (t - report < 79800000ull * 10) return;
     const uint64_t frames = mkw_renderer_frames(); static char text[4096];
