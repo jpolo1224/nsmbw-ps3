@@ -812,10 +812,11 @@ static void fit_width(void)
     if (test) eighths = (u32)test;
     else if (g_rsx_behind_count != seen) {
         seen = g_rsx_behind_count;
-        late  = took > 79800u * 31u / 2u ? late + 1u : 0u;
-        early = eighths < 8u && took * (eighths + 1u) / eighths < 79800u * 13u ? early + 1u : 0u;
-        if (late >= 2u && eighths > least) { eighths--; late = 0; g_narrow_changes++; }
-        else if (early >= 60u) { eighths++; early = 0; g_narrow_changes++; }
+        /* One late picture is no trouble, a run of them is: two up, one down */
+        late  = took > 79800u * 31u / 2u ? late + 2u : late ? late - 1u : 0u;
+        early = eighths == 8u ? 0u : took * (eighths + 1u) / eighths < 79800u * 13u ? early + 1u : early > 8u ? early - 8u : 0u;
+        if (late >= 10u) { late = 0; early = 0; if (eighths > least) { eighths--; g_narrow_changes++; } }
+        else if (early >= 120u) { eighths++; early = 0; late = 0; g_narrow_changes++; }
     }
     g_rsx.width = (full * eighths / 8u) & ~7u;
     if (eighths < 8u) g_narrow_pictures++;
