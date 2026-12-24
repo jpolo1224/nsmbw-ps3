@@ -6,11 +6,12 @@
 #include "abi_bridge.h"
 #include "nsmbw_va.h"
 #include <cstdio>
+#include <cstring>
 
 extern uint32_t g_ps3Scene;
 
 // debug/effect.txt has names of the game's effects, each with a number of pictures: "Wm_ob_starcoinget 20" plays that one
-// where Mario is every 20 pictures of a level, for finding out what an effect costs
+// where Mario is every 20 pictures of a level, for finding out what an effect costs. "starcoin 150" gives him a star coin
 static void testEffects() {
     static struct { char name[48]; unsigned every; } s_list[8];
     static int s_count = -1; static unsigned s_picture;
@@ -33,6 +34,11 @@ static void testEffects() {
         const uint32_t at = 0x80001800u + 64 * i;  // the Wii's own programs leave this unused
         for (int k = 0; k < 48; k++) Memory::Write8(at + k, uint8_t(s_list[i].name[k]));
         *c = saved;
+        if (!std::strcmp(s_list[i].name, "starcoin")) {
+            c->gpr[3] = 61; c->gpr[4] = 0; c->gpr[5] = player + 0xAC; c->gpr[6] = 0; c->gpr[7] = 0;
+            InvokeIndirectCpu(NSMBW_VA(0x80064610u), c);  // dActor_c::construct
+            continue;
+        }
         c->gpr[3] = at; c->gpr[4] = 0; c->gpr[5] = player + 0xAC; c->gpr[6] = 0; c->gpr[7] = 0;
         InvokeIndirectCpu(0x8016C890u, c);  // mEf::createEffect
     }

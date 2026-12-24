@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sysutil/sysutil.h>
 #include <unistd.h>
+#include "ax_fast.h"
 
 uint32_t ps3_sound_gaps();
 extern "C" uint32_t g_narrow_pictures, g_narrow_changes; extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost; extern "C" uint64_t g_rsx_behind_ticks; extern "C" uint32_t g_rsx_behind_count, g_rsx_behind_long;
@@ -372,6 +373,9 @@ void housekeeping() {
         if (was[0] && n > 0) { const double all = ms(1) * double(now[0] - was[0]) / n, draw = ms(1) * double(now[1] - was[1]) / n, refresh = ms(1) * double(now[2] - was[2]) / n;
             ps3_log("[gx] the game's side: %.1f pictures a second; for each %.1f ms at work, %.1f waiting for the drawing, %.1f for the refresh\n", 1000.0 / all, all - draw - refresh, draw, refresh); }
         std::memcpy(was, now, sizeof was);
+        static uint64_t mixed[2]; static uint32_t voices; const uint64_t mix[2] = {AxFast::g_worked, AxFast::g_waited}; const uint32_t v = AxFast::g_voices;
+        if (n > 0) ps3_log("[gx] sound a picture: %.2f ms of mixing, %.0f voices, the game waited %.2f ms for it\n", ms(1) * double(mix[0] - mixed[0]) / n, double(v - voices) / n, ms(1) * double(mix[1] - mixed[1]) / n);
+        std::memcpy(mixed, mix, sizeof mixed); voices = v;
         // only in a program made with LIFT_COUNT=1 (tools/lift): how often the game's code does what a PS3 is slow at
         static uint64_t countN; static uint32_t before[13]; uint32_t c[13]; for (int i = 0; i < 13; i++) c[i] = Memory::Read32(0x80430300u + 4 * i);
         if (c[0] && now[3] != countN) { const double p = double(now[3] - countN);

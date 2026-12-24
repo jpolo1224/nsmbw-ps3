@@ -65,6 +65,40 @@ patch("runtime/src/hle/vi.cpp", os.path.join(port, "runtime/src/hle/vi.cpp"),
     ("    const bool retraceIsNext = retraceDeadline <= now + 1ms;\n    SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,\n                        kFinalSpinWindow);\n",
      "    ps3_gx_idle(unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::min<Clock::duration>(retraceDeadline - now, 1ms)).count()));\n"))
 
+# The sound mixer's inner loops (ps3/src/ax_fast.h, ax_run.inc): the same sound with far less waiting on a PS3
+A = "runtime/src/hle/audio/"
+patch(A + "ax_internal.h", os.path.join(port, A + "ax_internal.h"),
+    ("    static uint8_t ReadAram8(uint32_t addr) {\n", '#include "../../../../../../ps3/src/ax_run.inc"\n\n    static uint8_t ReadAram8(uint32_t addr) {\n'))
+patch(A + "ax_mix_kernels.h", os.path.join(port, A + "ax_mix_kernels.h"),
+    ("#include <cstddef>\n", '#include "../../../../../../ps3/src/ax_fast.h"\n#include <cstddef>\n'),
+    ("    return MixAddRampScalar(out, input, count, volume, delta, dpop);\n#endif", "    if (AxFast::MixAdd(out, input, count, volume, delta, dpop)) return static_cast<uint16_t>(volume + count * delta);\n    return MixAddRampScalar(out, input, count, volume, delta, dpop);\n#endif"),
+    ("    return ScaleRampScalar(samples, count, volume, delta);\n#endif", "    if (AxFast::Scale(samples, count, volume, delta)) return static_cast<uint16_t>(volume + count * delta);\n    return ScaleRampScalar(samples, count, volume, delta);\n#endif"),
+    ("    MixAccumRamp32Scalar(dst, src, ramp, count);\n#endif", "    if (count && ramp[0] == 0x8000 && ramp[count - 1] == 0x8000) { for (uint32_t i = 0; i < count; i++) dst[i] += src[i]; return; }  // a ramp goes one way\n    MixAccumRamp32Scalar(dst, src, ramp, count);\n#endif"))
+patch(A + "ax_mix.cpp", os.path.join(port, A + "ax_mix.cpp"),
+    ("            m_mixIdle.wait(lock, [this] { return !m_mixPending", "            AxFast::Clock clock{AxFast::g_waited};\n            m_mixIdle.wait(lock, [this] { return !m_mixPending"),
+    ("            try {\n                ExecuteCommandList(", "            try {\n                AxFast::Clock clock{AxFast::g_worked};\n                ExecuteCommandList("),
+    ("        accel.Setup(&pb);\n", "        accel.Setup(&pb); AxFast::g_voices++;\n"),
+    ("    static void GenerateVolumeRamp(uint16_t* output, uint16_t from, uint16_t to, size_t count) {\n", "    static void GenerateVolumeRamp(uint16_t* output, uint16_t from, uint16_t to, size_t count) {\n        if (from == to) { std::fill(output, output + count, from); return; }\n"),
+    ("        std::array<int16_t, kAxSamplesPerFrame> samples{};\n        Resample(", "        alignas(16) std::array<int16_t, kAxSamplesPerFrame> samples{};\n        Resample("),
+    ("    std::array<std::array<int, kAxSamplesPerFrame>, kAxRegularBusCount> m_bus{};", "    alignas(16) std::array<std::array<int, kAxSamplesPerFrame>, kAxRegularBusCount> m_bus{};"),
+    ("        m_hasCoeffs = true;\n", "        m_hasCoeffs = true;\n        AxFast::Check(m_coeffs.data(), [](auto&&... a) { AxMixKernels::MixAddRampScalar(a...); }, [](auto&&... a) { AxMixKernels::ScaleRampScalar(a...); });\n"),
+    ("                         const int16_t* coeffs) {\n        pb.src.cur_addr_frac =", """                         const int16_t* coeffs) {
+        const uint32_t ratio = Hilo(pb.src.ratio_hi, pb.src.ratio_lo), pos = pb.src.cur_addr_frac;
+        const uint64_t total = pos + static_cast<uint64_t>(ratio) * count;
+        if (pb.src_type <= 1 && total < 1024u << 16) {
+            const uint32_t want = static_cast<uint32_t>(total >> 16);
+            const int16_t* const table = pb.src_type == 0 ? VoiceCoefficients(coeffs, pb.coef_select) : nullptr;
+            alignas(16) int16_t in[1024 + 16];
+            std::memcpy(in, pb.src.last_samples, 8);
+            accel.ReadRun(in + 4, want);
+            if (table) AxFast::Voice(in, pos + ratio, ratio, table, out, count);
+            else AxFast::Linear(in, pos + ratio, ratio, out, count);
+            std::memcpy(pb.src.last_samples, in + want, 8);
+            pb.src.cur_addr_frac = static_cast<uint16_t>(total);
+            return;
+        }
+        pb.src.cur_addr_frac ="""))
+
 # The port's menu. Its pictures and fonts stay as they are on the disc (overlay.cpp colors them while they are drawn),
 # and are read in one go. Nothing may ask for a setting before main() has said where the settings are
 A = "runtime/src/product/nsmbw_menu_art.cpp"
