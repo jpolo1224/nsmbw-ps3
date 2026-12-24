@@ -378,8 +378,8 @@ void Lift::run() {
         case 56: case 57: case 60: case 61: {
             int d = int(w << 20) >> 20, g = w >> 12 & 7, one = w >> 15 & 1; bool up = i.op & 1, ldq = i.op < 60;
             if (save[k]) { if (ldq) { if (emit) forget(i.d); } else if (emit) putback(i.d); E(ldq ? Df(58, 2, 1, d) : ld(2, ctx::PS1 + 8 * i.d)); E(ldq ? st(2, ctx::PS1 + 8 * i.d) : Df(62, 2, 1, d)); note("whole float kept"); break; }
-            const int form = packed_form[g];
-            if (g && form >= 0 && !hw(i.a, d) && !fifo(i.a, d) && !(i.a == 2 && d + SDA2_OFF > 32767 - 8) && (!emit || room(4))) {
+            const int form = packed_form[g], scale = packed_scale[g];
+            if (g && form >= 0 && !(scale && !ldq) && !hw(i.a, d) && !fifo(i.a, d) && !(i.a == 2 && d + SDA2_OFF > 32767 - 8) && (!emit || room(4))) {
                 int b = base(i.a, d); const int step = form & 1 ? 2 : 1;
                 if (ldq) {
                     auto one_of = [&](int n, int to, int slot) { E(Df(form & 1 ? 40 : 34, 2, b, d + n * step)); if (form >= 6) E(Xf(31, 2, 2, 0, form == 6 ? 954 : 922)); E(st(2, slot)); (void)to; };
@@ -388,6 +388,7 @@ void Lift::run() {
                         one_of(0, i.d, ctx::SPILL); if (wants && !one) one_of(1, t, ctx::SPILL + 8);
                         E(lfd(i.d, ctx::SPILL)); if (wants) E(one ? Df(48, t, 13, ctx::ONE) : lfd(t, ctx::SPILL + 8));
                         E(Xf(63, i.d, 0, i.d, 846)); if (wants) { if (!one) E(Xf(63, t, 0, t, 846)); becomes(i.d, t); }
+                        if (scale) { int q = take(); E(Df(48, q, 13, ctx::SCALE + (scale == 8 ? 8 : 0))); E(Af(59, i.d, i.d, 0, q, 25)); if (wants && !one) E(Af(59, t, t, 0, q, 25)); }
                     }
                 } else if (emit) {
                     const int L = ctx::LIMIT + 8 * (form - 4), a = take(), z = take();
@@ -425,7 +426,12 @@ void Lift::run() {
             break;
         case 4: {
             if (i.x == 1014) { trap("dcbz_l"); break; }
-            unsigned x6 = i.x & 63; if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) { trap("packed load or store, indexed"); break; }
+            unsigned x6 = i.x & 63; if (x6 == 6 && !(w >> 7 & 7) && i.a && i.a != 2 && i.b != 2 && !close(i.a) && !close(i.b) && (!emit || room(3))) {  // two floats at the sum of two registers
+                E(Xf(31, 2, i.a, i.b, 266)); E(clr(2, 2)); const bool one = w >> 10 & 1;
+                if (emit) { forget(i.d); leave(i.d); if (wants) { int t = take(); E(one ? Df(48, t, 13, ctx::ONE) : Df(48, t, 2, 4)); E(Df(48, i.d, 2, 0)); becomes(i.d, t); } else E(Df(48, i.d, 2, 0)); }
+                note("packed load made"); break;
+            }
+            if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) { trap("packed load or store, indexed"); break; }
             note("pair calculated"); if (i.rc) bad("float compare bits");
             if (room(5) && (fw || i.x == 64 || i.x == 96 || i.x == 0 || i.x == 32)) {
                 const int A = i.a, B = i.b, C = i.c, X = i.d, x5 = i.x & 31; int p = -1; const bool two = wants; if (two) note("pair in floats");

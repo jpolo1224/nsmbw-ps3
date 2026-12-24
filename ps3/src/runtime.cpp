@@ -93,7 +93,7 @@ void ps3_start_shared_block() {
     std::memset(reinterpret_cast<void*>(uintptr_t(CTX)), 0, 0xD00);
     at<uint32_t>(HLE) = entry(ps3_hle_entry); at<uint32_t>(TRAP) = entry(ps3_trap_entry);
     at<uint32_t>(FIFO) = uint32_t(uintptr_t(s_fifo)); at<float>(ONE) = 1.0f; {   // the ends of the packed numbers' ranges (tools/lift/lift.h: LIMIT)
-        static const float limit[8] = {255.0f, 0.0f, 65535.0f, 0.0f, 127.0f, -128.0f, 32767.0f, -32768.0f}; for (int i = 0; i < 8; i++) at<float>(CTX + 0x160 + 4 * i) = limit[i]; }
+        static const float limit[8] = {255.0f, 0.0f, 65535.0f, 0.0f, 127.0f, -128.0f, 32767.0f, -32768.0f}; for (int i = 0; i < 8; i++) at<float>(CTX + 0x160 + 4 * i) = limit[i]; at<float>(CTX + 0x180) = 1.0f / 32; at<float>(CTX + 0x188) = 1.0f / 256; }
      at<uint32_t>(MSR) = 0x8000u | 0x2000u | 0x30u;
     at<uint32_t>(HOST_TOC) = uint32_t(ps3_r2()); at<uint32_t>(HOST_TLS) = uint32_t(ps3_r13());
 }
@@ -131,10 +131,10 @@ void ps3_report_costs(double pictures) {
         std::memset(c, 0, sizeof s_ours);
     }
 }
-// The forms of packed numbers (GQR 2 to 5): tools/lift/lift.cpp counts on each having one value from when it is first set
+// The forms of packed numbers (GQR 2 to 7): tools/lift/lift.cpp counts on each having one value from when it is first set
 static void packedForms(uint32_t where) {
-    static const uint32_t usual[4] = {0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u}; static uint32_t set, told;
-    for (int g = 0; g < 4; g++) if (s_gqr[g + 2]) {
+    static const uint32_t usual[6] = {0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u, 0x05070507u, 0x08070807u}; static uint32_t set, told;
+    for (int g = 0; g < 6; g++) if (s_gqr[g + 2]) {
         const uint32_t q = at<uint32_t>(s_gqr[g + 2]);
         if (q == usual[g]) { if (!(set >> g & 1)) { set |= 1u << g; ps3_log("[ps3] packed numbers of form %d are set\n", g + 2); } }
         else if ((set >> g & 1 || q) && told++ < 20) ps3_log("[ps3] packed numbers of form %d are %08x (at %08x)\n", g + 2, q, where);

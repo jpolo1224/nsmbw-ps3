@@ -9,13 +9,14 @@
 
 // The forms of packed numbers (GQR 0 to 7): the game sets each once and never changes it. ps3/src/runtime.cpp says so if it does.
 // 0: floats, 4: 8 bits, 5: 16 bits, 6 and 7: with a sign; -1: left to ps3/src/runtime.cpp
-constexpr int packed_form[8] = {0, -1, 4, 5, 6, 7, -1, -1};
+constexpr int packed_form[8] = {0, -1, 4, 5, 6, 7, 7, 7};
+constexpr int packed_scale[8] = {0, 0, 0, 0, 0, 0, 5, 8};  // the numbers are this many powers of two larger than what they stand for
 
 // The block the game's code and ours share. It lies at the far end of the main thread's stack, in reach of r13.
 namespace ctx {
 constexpr uint32_t AT = 0x8042FD00u, SIZE = 0xD00;
 constexpr int BASE = int(AT - game::SDA);
-constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, HOST_SP = BASE + 0x13C, HOST_TOC = BASE + 0x140, HOST_TLS = BASE + 0x144, T0 = BASE + 0x148, T1 = BASE + 0x150, LIMIT = BASE + 0x160, SPR = BASE + 0x200;
+constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, HOST_SP = BASE + 0x13C, HOST_TOC = BASE + 0x140, HOST_TLS = BASE + 0x144, T0 = BASE + 0x148, T1 = BASE + 0x150, LIMIT = BASE + 0x160, SCALE = BASE + 0x180, SPR = BASE + 0x200;
 }
 constexpr int SDA2_OFF = int(game::SDA2 - game::SDA);
 

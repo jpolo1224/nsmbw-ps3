@@ -98,6 +98,7 @@ struct Run {
                 if (a >> 8 == 0xCC0080) throw Out();
                 for (int n = 0; n < count; n++) { ea(a + n * size); if (i.op < 60) { u32 x = u32(gm.get(a + n * size, size)); v[n] = form == 4 || form == 5 ? int(x) : form == 6 ? int(int8_t(x)) : int(int16_t(x)); }
                     else { double x = n ? c.p[i.d] : c.f[i.d], lo = form == 6 ? -128 : form == 7 ? -32768 : 0, hi = form == 4 ? 255 : form == 5 ? 65535 : form == 6 ? 127 : 32767; put(a + n * size, size, u32(x != x ? int(hi) : int(x < lo ? lo : x > hi ? hi : x)) & (size == 1 ? 0xFF : 0xFFFF)); } }
+                if (packed_scale[w >> 12 & 7]) { if (i.op >= 60) throw Out(); for (int n = 0; n < count; n++) v[n] = ldexp(v[n], -packed_scale[w >> 12 & 7]); }
                 if (i.op < 60) { if (count == 1) v[1] = 1; c.f[i.d] = v[0]; c.p[i.d] = v[1]; } if (i.op & 1) c.r[i.a] = a; break; }
             u32 a = R(i.a) + (int(w << 20) >> 20); bool one = w >> 15 & 1; int k = L.at(pc);
             if (L.save[k]) { if (i.op < 60) c.p[i.d] = dbl(gm.get(ea(a), 8)); else gm.put(ea(a), 8, bits(c.p[i.d])); break; }
@@ -105,7 +106,8 @@ struct Run {
             else { guestSave = L.save[k]; put(a, 4, fb(float(c.f[i.d]))); if (!one) put(a + 4, 4, fb(float(c.p[i.d]))); if (guestSave) { gw.pop_back(); gw.pop_back(); guestSave = false; } } if (i.op & 1) c.r[i.a] = a; break; }
         case 59: case 63: Both::fpu(c, w, false); break;
         case 4: {
-            double A = c.f[i.a], B = c.f[i.b], C = c.f[i.c], A1 = c.p[i.a], B1 = c.p[i.b], C1 = c.p[i.c], x, y; int x5 = i.x & 31, x6 = i.x & 63; if (i.x == 1014 || x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) throw Out(); auto S = Both::sng;
+            double A = c.f[i.a], B = c.f[i.b], C = c.f[i.c], A1 = c.p[i.a], B1 = c.p[i.b], C1 = c.p[i.c], x, y; int x5 = i.x & 31, x6 = i.x & 63; if (x6 == 6 && !(w >> 7 & 7)) { u32 a = (i.a ? R(i.a) : 0) + R(i.b); if (a >> 8 == 0xCC0080) throw Out(); load(48, i.d, a); double p = c.f[i.d], q = 1; if (!(w >> 10 & 1)) { ea(a + 4); q = nan1(fl(u32(gm.get(a + 4, 4)))); } c.f[i.d] = p; c.p[i.d] = q; break; }
+            if (i.x == 1014 || x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) throw Out(); auto S = Both::sng;
             if (x5 == 18 || x5 == 20 || x5 == 21 || x5 == 25 || x5 >= 28) x = S(Both::arith(x5, A, B, C)), y = S(Both::arith(x5, A1, B1, C1));
             else if (x5 == 23) x = A >= 0 ? C : B, y = A1 >= 0 ? C1 : B1; else if (x5 == 24) x = S(1 / B), y = S(1 / B1); else if (x5 == 26) x = S(1 / nan1(sqrt(B))), y = S(1 / nan1(sqrt(B1)));
             else if (x5 == 10) x = S(A + B1), y = C1; else if (x5 == 11) x = C, y = S(A + B1); else if (x5 == 12) x = S(A * C), y = S(A1 * C); else if (x5 == 13) x = S(A * C1), y = S(A1 * C1); else if (x5 == 14) x = S(fma(A, C, B)), y = S(fma(A1, C, B1)); else if (x5 == 15) x = S(fma(A, C1, B)), y = S(fma(A1, C1, B1));
@@ -185,7 +187,7 @@ struct Run {
         u64 q = seed; auto rnd = [&] { return q = mix(q); };
         for (int r = 0; r < 32; r++) { u64 k = rnd(); u32 v; switch (k & 7) { case 0: case 1: case 2: case 3: v = 0x80D00000u + (u32(k >> 8) & 0x3FFFC); break; case 4: v = u32(k >> 8) & 0x3F; break; case 5: v = -(u32(k >> 8) & 0x3F); break; case 6: v = 0; break; default: v = u32(k >> 16); } g.r[r] = v; h.r[r] = rnd() << 32 | v; g.f[r] = h.f[r] = double(float(int(rnd() & 0xFFFF) - 0x8000) / 32.f); g.p[r] = double(float(int(rnd() & 0xFFFF) - 0x8000) / 32.f); hm.put(ctx::AT + 8 * r, 8, bits(g.p[r])); }
         g.r[1] = h.r[1] = 0x80DF0000u; g.r[13] = h.r[13] = game::SDA; g.r[2] = game::SDA2; g.cr = h.cr = u32(rnd()); g.ca = h.ca = rnd() & 1; g.ctr = h.ctr = u32(rnd() & 63) + 1;
-        g.lr = 0x80000100u; h.lr = 0xF000; hm.put(game::SDA + ctx::FIFO, 4, 0x91000003u); hm.put(game::SDA + ctx::ONE, 4, 0x3F800000u); hm.put(game::SDA + ctx::TRAP, 4, 0xE000); { static const float limit[8] = {255, 0, 65535, 0, 127, -128, 32767, -32768}; for (int z = 0; z < 8; z++) hm.put(game::SDA + ctx::LIMIT + 4 * z, 4, fb(limit[z])); }
+        g.lr = 0x80000100u; h.lr = 0xF000; hm.put(game::SDA + ctx::FIFO, 4, 0x91000003u); hm.put(game::SDA + ctx::ONE, 4, 0x3F800000u); hm.put(game::SDA + ctx::TRAP, 4, 0xE000); { static const float limit[8] = {255, 0, 65535, 0, 127, -128, 32767, -32768}; for (int z = 0; z < 8; z++) hm.put(game::SDA + ctx::LIMIT + 4 * z, 4, fb(limit[z])); hm.put(game::SDA + ctx::SCALE, 4, fb(1.f / 32)); hm.put(game::SDA + ctx::SCALE + 8, 4, fb(1.f / 256)); }
         // jumps through a register find their way in the game's code area; only ours reads it there
         int k = L.at(start); u32 pc = start; pch = HB + L.ins[k].host; int steps = 0;
         u32 sure = ~0u;  // floats that code may count on: after a call only those a function has to keep, and what it gives back
