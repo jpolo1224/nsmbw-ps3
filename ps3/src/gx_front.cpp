@@ -368,11 +368,12 @@ void housekeeping() {
             ps3_log("[gx] the game's side: %.1f pictures a second; for each %.1f ms at work, %.1f waiting for the drawing, %.1f for the refresh\n", 1000.0 / all, all - draw - refresh, draw, refresh); }
         std::memcpy(was, now, sizeof was);
         // only in a program made with LIFT_COUNT=1 (tools/lift): how often the game's code does what a PS3 is slow at
-        static uint64_t wasCount, countN; static uint32_t before[13]; uint32_t c[13]; for (int i = 0; i < 13; i++) c[i] = Memory::Read32(0x80430300u + 4 * i);
+        static uint64_t countN; static uint32_t before[13]; uint32_t c[13]; for (int i = 0; i < 13; i++) c[i] = Memory::Read32(0x80430300u + 4 * i);
         if (c[0] && now[3] != countN) { const double p = double(now[3] - countN);
             ps3_log("[count] a picture: %.0f instructions, fifo %.0f + floats %.0f, pairs %.0f, pair loads and stores %.0f, halves %.0f, looked-up jumps %.0f, floats kept %.0f, ours %.0f, addresses %.0f, two registers %.0f, carries %.0f, estimates %.0f\n",
                 (c[0] - before[0]) / p, (c[1] - before[1]) / p, (c[2] - before[2]) / p, (c[3] - before[3]) / p, (c[4] - before[4]) / p, (c[5] - before[5]) / p, (c[6] - before[6]) / p, (c[7] - before[7]) / p, (c[8] - before[8]) / p, (c[9] - before[9]) / p, (c[10] - before[10]) / p, (c[11] - before[11]) / p, (c[12] - before[12]) / p); }
-        std::memcpy(before, c, sizeof c); countN = now[3]; (void)wasCount;
+        if (now[3] != countN) ps3_report_costs(double(now[3] - countN));
+        std::memcpy(before, c, sizeof c); countN = now[3];
     }
     { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
     s_slow = {}; s_over20 = s_over30 = 0;

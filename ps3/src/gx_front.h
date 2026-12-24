@@ -2,6 +2,7 @@
 #include <cstdint>
 struct CpuContext;
 void ps3_drain_fifo();
+void ps3_report_costs(double pictures);
 namespace gx {
 void start();                                 // after the game's memory is there
 void feed(const uint8_t* bytes, uint32_t n);  // graphics commands from the game

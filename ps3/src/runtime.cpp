@@ -108,12 +108,34 @@ void ps3_drain_fifo() {
 
 // ---- the game calls one of our functions
 static uint32_t s_seen[4096 / 32];
+// only in a program made with LIFT_COUNT=1 (tools/lift): what the calls out of the game's code cost
+static inline uint64_t clockNow() { uint64_t t; do { __asm__ volatile("mftb %0" : "=r"(t)); } while (!t); return t; }
+static inline bool counting() { return at<uint32_t>(CTX + 0x600) != 0; }
+struct Cost { uint64_t ticks; uint32_t n; };
+static Cost s_ours[4096], s_traps[4096];
+void ps3_report_costs(double pictures) {
+    if (!counting() || pictures <= 0) return;
+    for (int kind = 0; kind < 2; kind++) {
+        Cost* c = kind ? s_traps : s_ours; double all = 0, n = 0;
+        for (int i = 0; i < 4096; i++) { all += double(c[i].ticks); n += c[i].n; }
+        ps3_log("[count] %s: %.0f a picture, %.3f ms\n", kind ? "instructions stood in for" : "our functions (with what they call)", n / pictures, all / 79800.0 / pictures);
+        for (int k = 0; k < 14; k++) {
+            int best = 0; for (int i = 1; i < 4096; i++) if (c[i].ticks > c[best].ticks) best = i;
+            if (!c[best].ticks) break;
+            if (kind) ps3_log("[count]   %08x %08x: %.1f, %.3f ms\n", T.trap[2 * best], T.trap[2 * best + 1], c[best].n / pictures, double(c[best].ticks) / 79800.0 / pictures);
+            else ps3_log("[count]   %08x %s: %.1f, %.3f ms\n", T.hle[best], s_hleName[best], c[best].n / pictures, double(c[best].ticks) / 79800.0 / pictures);
+            c[best].ticks = 0;
+        }
+        std::memset(c, 0, sizeof s_ours);
+    }
+}
 extern "C" void ps3_hle_dispatch(uint32_t i, CpuContext* ctx) {
     ps3_drain_fifo();
     if (i >= T.hles || !s_hle[i]) ps3_fatal("the game called %08x, which has no function here", i < T.hles ? T.hle[i] : i);
     if (i < 4096 && !(s_seen[i / 32] >> (i % 32) & 1)) { s_seen[i / 32] |= 1u << (i % 32); ps3_log("[call] %08x %s (from %08x)\n", T.hle[i], s_hleName[i], ctx->lr); }
     CpuContextScope scope(ctx);
-    s_hle[i](ctx);
+    if (!counting()) { s_hle[i](ctx); return; }
+    const uint64_t t = clockNow(); s_hle[i](ctx); s_ours[i % 4096].ticks += clockNow() - t; s_ours[i % 4096].n++;
 }
 
 // ---- the game reaches an instruction the PS3 does not have
@@ -143,7 +165,12 @@ static void paired(CpuContext* c, uint32_t a, unsigned reg, unsigned g, bool one
     if (load) { c->fpr[reg].d = unpack(a, type, scale); second = one ? 1.0 : unpack(a + step, type, scale); }
     else { pack(a, c->fpr[reg].d, type, scale); if (!one) pack(a + step, second, type, scale); }
 }
+static void standIn(uint32_t i, CpuContext* c);
 extern "C" void ps3_trap_dispatch(uint32_t i, CpuContext* c) {
+    if (!counting()) { standIn(i, c); return; }
+    const uint64_t t = clockNow(); standIn(i, c); s_traps[i % 4096].ticks += clockNow() - t; s_traps[i % 4096].n++;
+}
+static void standIn(uint32_t i, CpuContext* c) {
     if (i >= T.traps) ps3_fatal("unknown instruction number %u", i);
     const uint32_t pc = T.trap[2 * i], w = T.trap[2 * i + 1];
     const unsigned op = w >> 26, d = w >> 21 & 31, a = w >> 16 & 31, b = w >> 11 & 31, x = w >> 1 & 0x3FF;
