@@ -35,7 +35,11 @@ static void testEffects() {
         for (int k = 0; k < 48; k++) Memory::Write8(at + k, uint8_t(s_list[i].name[k]));
         *c = saved;
         if (!std::strcmp(s_list[i].name, "starcoin")) {
-            c->gpr[3] = 61; c->gpr[4] = 0; c->gpr[5] = player + 0xAC; c->gpr[6] = 0; c->gpr[7] = 0;
+            for (int k = 0; k < 3; k++) {  // a coin's place is its corner, his is between his feet
+                float v; uint32_t w = Memory::Read32(player + 0xAC + 4 * k); std::memcpy(&v, &w, 4);
+                v += k == 0 ? -12.0f : k == 1 ? 24.0f : 0.0f; std::memcpy(&w, &v, 4); Memory::Write32(at + 48 + 4 * k, w);
+            }
+            c->gpr[3] = 61; c->gpr[4] = 0; c->gpr[5] = at + 48; c->gpr[6] = 0; c->gpr[7] = 0;
             InvokeIndirectCpu(NSMBW_VA(0x80064610u), c);  // dActor_c::construct
             continue;
         }
