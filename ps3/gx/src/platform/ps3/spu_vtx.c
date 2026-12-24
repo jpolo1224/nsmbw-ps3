@@ -150,6 +150,35 @@ int spu_vtx_consumer_stats(unsigned i, u32 *w8)
     return 1;
 }
 
+/* What the SPUs say about themselves since the start, for the log. */
+void spu_vtx_health(u32 *left_out, u32 *first4, u32 *one_by_one)
+{
+    u32 i, k;
+    *left_out = *one_by_one = 0;
+    for (k = 0; k < 4; k++) first4[k] = 0;
+    if (!s_ring) return;
+    for (i = 0; i < s_nspu; i++) {
+        volatile u32 *w = (volatile u32 *)(s_ring + SPU_OFF_HB + i * SPU_LINE);
+        if (w[8] && !*left_out) for (k = 0; k < 4; k++) first4[k] = w[9 + k];
+        *left_out += w[8]; *one_by_one += w[13];
+    }
+}
+/* The jobs the SPUs are at when they do not go on: once, for the log. */
+static void say_jobs(void)
+{
+    u32 i, a;
+    for (i = 0; i < s_nspu; i++) {
+        const u32 d = *(volatile u32 *)(s_ring + SPU_OFF_DONE + i * SPU_LINE);
+        const SpuVtxJob *j = (const SpuVtxJob *)(s_ring + SPU_OFF_SLOTS + (d & (SPU_VTX_RING - 1u)) * sizeof(SpuVtxJobSlot));
+        LOG_WARN(LOG_CORE, "spu_vtx: SPU %u is at job %u: stream %08x, %u bytes, %u vertices of %u, %u commands, flags %x, to %08x, indices %u to %08x, skin %08x",
+                 (unsigned)i, (unsigned)d, (unsigned)j->stream_ea, (unsigned)j->stream_bytes, (unsigned)j->vert_count, (unsigned)j->vert_size,
+                 (unsigned)j->prims, (unsigned)j->flags, (unsigned)j->dest_ea, (unsigned)j->nidx, (unsigned)j->idx_ea, (unsigned)j->skin_ea);
+        for (a = 0; a < j->nattrs && a < SPU_VTX_MAX_ATTRS; a++)
+            LOG_WARN(LOG_CORE, "spu_vtx:   kind %u mode %u format %u x%u stride %u at %08x, %x known",
+                     (unsigned)j->attr[a].kind, (unsigned)j->attr[a].mode, (unsigned)j->attr[a].fmt, (unsigned)j->attr[a].count,
+                     (unsigned)j->attr[a].stride, (unsigned)j->attr[a].array_ea, (unsigned)j->window_len[a]);
+    }
+}
 int g_spu_vtx_enable = 1;
 int  spu_vtx_active(void)      { return s_on && g_spu_vtx_enable; }
 
@@ -538,6 +567,7 @@ int spu_vtx_submit(const SpuVtxJob *job)
             g_spu_join_timeouts++;
             s_on = 0;
             LOG_WARN(LOG_CORE, "spu_vtx: RING STALL -- SPU path disabled");
+            say_jobs();
             *ring_word(SPU_OFF_HEAD) = spu_done_min();
             s_done_cache = spu_done_min();
             return -1;

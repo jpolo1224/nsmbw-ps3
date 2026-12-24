@@ -53,9 +53,25 @@ static uint8_t  stat_out[SPU_LINE] __attribute__((aligned(128)));
 static inline uint32_t dec_now(void) { return spu_read_decrementer(); }
 static inline uint32_t dec_since(uint32_t t0) { return (t0 - dec_now()) & 0xFFFFFFFFu; }
 
+/* A transfer the MFC does not take stops all SPUs of the group for good, so
+ * none is sent: it is left out, counted, and the first one goes to the log. */
+static uint32_t st_bad, st_bad_first[4], st_gather_all;
+static int dma_legal(const void *ls, uint64_t ea, uint32_t size, uint32_t put)
+{
+    if ((((uint32_t)(uintptr_t)ls | (uint32_t)ea | size) & 15u) == 0 &&
+        (ea >> 32) == 0 && (uint32_t)ea >= 0x10000u && (uint32_t)ea + size > (uint32_t)ea &&
+        (uint32_t)(uintptr_t)ls + size <= 0x40000u)
+        return 1;
+    if (!st_bad++) {
+        st_bad_first[0] = put; st_bad_first[1] = (uint32_t)(uintptr_t)ls;
+        st_bad_first[2] = (uint32_t)ea; st_bad_first[3] = size;
+    }
+    return 0;
+}
 static void dma_get(void *ls, uint64_t ea, uint32_t size, int tag)
 {
     uint8_t *p = (uint8_t *)ls;
+    if (size && !dma_legal(ls, ea, size, 0)) return;
     while (size) {
         uint32_t n = size > 16384u ? 16384u : size;
         mfc_get(p, ea, n, tag, 0, 0);
@@ -65,6 +81,7 @@ static void dma_get(void *ls, uint64_t ea, uint32_t size, int tag)
 static void dma_put(void *ls, uint64_t ea, uint32_t size, int tag)
 {
     uint8_t *p = (uint8_t *)ls;
+    if (size && !dma_legal(ls, ea, size, 1)) return;
     while (size) {
         uint32_t n = size > 16384u ? 16384u : size;
         mfc_put(p, ea, n, tag, 0, 0);
@@ -156,6 +173,8 @@ static void publish_stats(void)
     w[1] = st_jobs; w[2] = st_poll; w[3] = st_work; w[4] = st_workdma;
     w[5] = st_total;
     w[6] = st_gather; w[7] = st_gjobs;
+    w[8] = st_bad; w[9] = st_bad_first[0]; w[10] = st_bad_first[1]; w[11] = st_bad_first[2]; w[12] = st_bad_first[3];
+    w[13] = st_gather_all;
     dma_put(stat_out, g_ring + SPU_OFF_HB + g_id * SPU_LINE, SPU_LINE, TAG_OUT);
     dma_wait(TAG_OUT);
     /* Per-window, not cumulative: a running total divided by a running job
@@ -307,7 +326,7 @@ static uint32_t attr_pos(const SpuVtxJob *j, unsigned want)
 static uint16_t local_base[SPU_VTX_MAX_ATTRS];
 static uint8_t  gather[SPU_VTX_MAX_ATTRS];
 /* Staging for the one-element fallback above; 128-aligned for the MFC. */
-static uint8_t  elem_buf[256] __attribute__((aligned(128)));
+static uint8_t  elem_buf[512] __attribute__((aligned(128)));    /* an element (255 bytes at most) in whole lines */
 
 /* A job's primitives in stream order: one headerless primitive for a plain
  * job, `prims` commands for a run. NOP padding between commands is skipped. */
@@ -434,12 +453,13 @@ static void decode_vertex(const SpuVtxJob *j, const uint8_t *vp, float *ov, int 
                 /* Window did not fit: fetch this one element. Slow,
                  * and correct, and it happens on the consumer that
                  * has time to spare rather than on the PPE. */
-                dma_get(elem_buf, at->array_ea +
+                /* elements lie at any address: whole lines, like the rest */
+                const uint32_t skew = dma_get_window(elem_buf, at->array_ea +
                         ((uint32_t)local_base[a] + idx) * at->stride,
-                        (at->stride + 15u) & ~15u, TAG_IN);
+                        at->stride, TAG_IN);
                 dma_wait(TAG_IN);
-                src = elem_buf;
-                st_gather++;
+                src = elem_buf + skew;
+                st_gather++; st_gather_all++;
             } else {
                 src = window_buf + window_off[a] + idx * at->stride;
             }
@@ -829,7 +849,7 @@ static void run_job(const SpuVtxJob *j)
 
 int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
-    uint32_t next, sleeps = 0, idle_from;
+    uint32_t next, sleeps = 0, idle_from, told_bad = 0;
     (void)arg3; (void)arg4;
     g_ring = arg1;                     /* sysSpuThreadArgument.arg0 */
     g_id   = (uint32_t)arg2;           /* consumer index, 0..nspu-1        */
@@ -900,7 +920,7 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
         /* Every 256 jobs, not every job: the stats put is itself a round trip
          * and must not become part of what it is measuring. */
         st_jobs++; st_total++;
-        if (st_jobs >= 256u) publish_stats();
+        if (st_jobs >= 256u || (st_bad && !told_bad)) { told_bad = st_bad; publish_stats(); }
         idle_from = dec_now();
     }
     publish(SPU_OFF_HB + g_id * SPU_LINE, 0xC0DEDEADu);
