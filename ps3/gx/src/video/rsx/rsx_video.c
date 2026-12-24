@@ -2130,6 +2130,8 @@ double rsx_display_hz(void)
     return hz > 0.0 ? hz : 0.0;
 }
 
+/* From the last command of a picture to the RSX being through with it, added up for the log */
+u64 g_rsx_behind_ticks; u32 g_rsx_behind_count, g_rsx_behind_long;
 static void lag_observe(void)
 {
     u32 done;
@@ -2141,6 +2143,8 @@ static void lag_observe(void)
         return;
     now = timebase();
     s_lag_ms = (double)(now - s_lag_queued_tb[done % LAG_SLOTS]) / 79800.0;
+    g_rsx_behind_ticks += now - s_lag_queued_tb[done % LAG_SLOTS]; g_rsx_behind_count++;
+    if (now - s_lag_queued_tb[done % LAG_SLOTS] > 79800u * 14u) g_rsx_behind_long++;
     if (s_lag_seen_tb)
         s_lag_period_ms = (double)(now - s_lag_seen_tb) / 79800.0 / (double)(done - s_lag_seen);
     s_lag_seen = done;

@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 uint32_t ps3_sound_gaps();
-extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost;
+extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost; extern "C" uint64_t g_rsx_behind_ticks; extern "C" uint32_t g_rsx_behind_count, g_rsx_behind_long;
 extern "C" {
 void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one, uint32_t* odd);
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
@@ -382,6 +382,11 @@ void housekeeping() {
     }
     { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
     ps3_disc_report();
+    {   // is it the RSX that is too slow?
+        static uint64_t ticksWas; static uint32_t countWas, longWas; const uint64_t a = g_rsx_behind_ticks; const uint32_t n = g_rsx_behind_count, l = g_rsx_behind_long;
+        if (n != countWas) ps3_log("[gx] the RSX is through with a picture %.1f ms after its last command; over 14 ms for %u of %u\n", double(a - ticksWas) / 79800.0 / double(n - countWas), unsigned(l - longWas), unsigned(n - countWas));
+        ticksWas = a; countWas = n; longWas = l;
+    }
     s_slow = {}; s_over20 = s_over30 = 0;
     if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
     static unsigned reports;
