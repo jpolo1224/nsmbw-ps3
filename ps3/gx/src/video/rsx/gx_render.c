@@ -504,6 +504,13 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
                                             sizeof bp->tlut_mem[0]);
                 if (poff >= avail) poff = 0;
                 if (pn > avail - poff) pn = avail - poff;
+                {   /* what a picture with a palette was made from */
+                    static unsigned said;
+                    extern u32 g_tlut_last[4];
+                    if (said < 60) { said++; LOG_INFO(LOG_CORE, "palette: picture %08x %ux%u format %u, slot %08x: %04x %04x %04x %04x; the last one loaded: from %08x, 64 %06x 65 %06x, first %04x",
+                        t->address, t->width, t->height, t->format, t->tlut, bp->tlut_mem[poff], bp->tlut_mem[poff + 1], bp->tlut_mem[poff + 2], bp->tlut_mem[poff + 3],
+                        g_tlut_last[0], g_tlut_last[1], g_tlut_last[2], g_tlut_last[3]); }
+                }
                 drc = tex_decode_paletted((GXTextureFormat)t->format,
                                           t->address, t->width, t->height,
                                           tight, bp->tlut_mem + poff, pn, pfmt);

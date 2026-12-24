@@ -405,6 +405,7 @@ static void do_efb_copy(BPState *bp, u32 v)
 
 /* ------------------------------------------------------------------ */
 
+u32 g_tlut_last[4];
 void bp_write(BPState *bp, u8 reg, u32 value)
 {
     value &= 0x00FFFFFFu;
@@ -479,6 +480,7 @@ void bp_write(BPState *bp, u8 reg, u32 value)
         u32 i, changed = 0;
         extern u32 g_tlut_gen;
         if (count == 0) count = 16;
+        g_tlut_last[0] = bp->tlut_src; g_tlut_last[1] = bp->raw[0x64]; g_tlut_last[2] = value; g_tlut_last[3] = bp->read16 ? bp->read16(bp->tlut_src) : 0;
         /* bp.c models registers and deliberately does not reach into guest
          * memory; the embedder supplies the reader. */
         if (bp->read16) {
