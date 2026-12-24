@@ -96,3 +96,18 @@ patch(M, os.path.join(port, M),
       ("""{std::pair{-1, -1}, std::pair{0, -1}, std::pair{1, -1}, std::pair{-1, 0},
                                     std::pair{1, 0}, std::pair{-1, 1}, std::pair{0, 1}, std::pair{1, 1}}""",
        "{std::pair{-1, -1}, std::pair{1, -1}, std::pair{-1, 1}, std::pair{1, 1}}"))
+# Restart in the pause window: the port starts the course again from its count of the screen's refreshes, which here goes on
+# while the game sleeps until the next one. No thread of the game's is running then, and the sound's lock belongs to a thread:
+# the game stopped. So it is done where the controllers are read, by the game's own thread, as leaving a hint movie is.
+patch("projects/nsmbw/native/nsmbw_practice.cpp", os.path.join(port, "projects/nsmbw/native/nsmbw_practice.cpp"),
+    ("    if (g_restartRequested) {\n        if (!inCourse) {", """}
+
+extern "C" void NsmbwPracticeRestartIfAsked() {
+    uint32_t stop = 0;
+    Memory::TryRead32(kGameStopAddr, stop);
+    const bool inCourse = InNormalCourse();
+    if (g_restartRequested) {
+        if (!inCourse) {"""))
+patch("projects/nsmbw/native/nsmbw_kpad_overrides.cpp", os.path.join(port, "projects/nsmbw/native/nsmbw_kpad_overrides.cpp"),
+    ("            RunMovieSkip();\n", "            RunMovieSkip();\n            NsmbwPracticeRestartIfAsked();\n"),
+    ('extern "C" int32_t NsmbwOptionsMenuTakeSound();', 'extern "C" void NsmbwPracticeRestartIfAsked();       // nsmbw_practice.cpp\nextern "C" int32_t NsmbwOptionsMenuTakeSound();'))
