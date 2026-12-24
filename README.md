@@ -1,7 +1,7 @@
 <h1 align="center">New Super Mario Bros. Wii for PlayStation 3</h1>
 
 <p align="center">
-  The whole Mushroom Kingdom at 60 FPS, for one to four players
+  The whole Mushroom Kingdom at up to 60 FPS, for one to four players
 </p>
 
 This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC version of New Super Mario Bros. Wii, running natively on the PlayStation 3.
