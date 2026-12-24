@@ -187,7 +187,7 @@ uint32_t s_skipBp[8] = {};  // the registers from 0x49 on, for a copy
 // makes textures by drawing (light, coins); one picture without them only leaves those as they were. That holds as long
 // as every picture makes the same ones, so nothing is left out until this has been so for a while. And it only helps
 // where the drawing is what takes long, not the game.
-struct { bool now; unsigned row, same; int64_t late; uint32_t copies, wereCopies, hash, wasHash[2]; uint64_t at, idle, flip, count; bool slow, most; } s_skip;
+struct { bool now; unsigned row, same; int64_t late; uint32_t copies, wereCopies, hash, wasHash[2]; uint64_t at, idle, flip, count; bool slow; } s_skip;
 unsigned s_slowerDrawing = 0, s_slowerGame = 0;
 void skipCopy(uint32_t w) {
     const uint32_t* const b = s_skipBp;  // where from, how large, where to
@@ -211,7 +211,7 @@ void skipPicture() {
     const int64_t refresh = int64_t(79800000.0 / (hz > 0.0 ? hz : 59.94)), took = int64_t(t - s_skip.at);
     if (!s_skip.now) {
         const int64_t busy = took - int64_t(s_idle - s_skip.idle) - int64_t(g_flip_wait_ticks - s_skip.flip);
-        s_skip.slow = busy > refresh * 3 / 10; s_skip.most = busy > refresh * 9 / 10;  // enough to win back; nearly all of it
+        s_skip.slow = busy > refresh * 9 / 10;
     }
     s_skip.at = t; s_skip.idle = s_idle; s_skip.flip = g_flip_wait_ticks;
     s_skip.same = (s_skip.hash == s_skip.wasHash[0] || s_skip.hash == s_skip.wasHash[1]) && s_skip.copies == s_skip.wereCopies ? s_skip.same + 1 : 0;
@@ -221,7 +221,7 @@ void skipPicture() {
     if (s_skip.late > refresh * 2) s_skip.late = refresh * 2;
     if (s_skip.now) s_skip.count++;
     s_skip.row = s_skip.now ? s_skip.row + 1 : 0;
-    s_skip.now = s_skip.slow && s_skip.same >= 10 && (s_skip.row == 0 ? s_skip.late > refresh * 6 / 10 : s_skip.row == 1 && s_skip.most && s_skip.late > refresh);
+    s_skip.now = s_skip.slow && s_skip.same >= 10 && (s_skip.row == 0 ? s_skip.late > refresh * 6 / 10 : s_skip.row == 1 && s_skip.late > refresh);
 }
 uint64_t s_gameJoin;
 void joinForGame() { const unsigned long long t = g_spu_join_ticks; spu_vtx_join(); s_gameJoin += g_spu_join_ticks - t; }
