@@ -56,7 +56,10 @@ patch("runtime/src/hle/os/os_scheduler.cpp", os.path.join(port, "runtime/src/hle
     ("                Audio_HLE_Poll(cpu);\n", "                Audio_HLE_Poll(cpu);\n                ps3_gx_service(cpu);\n"))
 # The files that come with the port lie next to the program
 patch("runtime/include/runtime_config.h", "runtime_config.h",
-    ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"))
+    ("ExecutableDirectory() {\n#ifdef _WIN32\n", "ExecutableDirectory() {\n#if defined(__PPU__)\n    return std::filesystem::path(\"/dev_hdd0/game/NSMBPS301/USRDIR\");\n#elif defined(_WIN32)\n"),
+    # a text setting (the language, the picture's shape) is put in quotes here: the library's way brings a console to a stop
+    ("    return toml::format(toml::value(std::string(value)));\n", "    std::string text(1, '\"');\n    for (const char c : value) { if (c == '\"' || c == '\\\\') text += '\\\\'; text += c; }\n    return text + '\"';\n"),
+    ("    const std::string normalizedSection = Trim(section);\n", "    input.close();\n    const std::string normalizedSection = Trim(section);\n"))
 # The game's 60 a second follow the television's, so that every refresh has a picture
 patch("runtime/src/hle/vi.cpp", os.path.join(port, "runtime/src/hle/vi.cpp"),
     ("bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n", "extern \"C\" double rsx_display_hz(void);\nextern \"C\" void ps3_gx_idle(unsigned us);\nbool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)\n{\n"),
