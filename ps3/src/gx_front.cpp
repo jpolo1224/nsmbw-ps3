@@ -18,7 +18,7 @@
 
 uint32_t ps3_sound_gaps();
 extern "C" {
-void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one);
+void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one, uint32_t* odd);
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
     void* ctx;
     void (*load_cp)(void*, uint8_t, uint32_t);
@@ -313,8 +313,8 @@ void housekeeping() {
         (unsigned long long)s_draws, (unsigned long long)s_lists, (unsigned long long)s_unknown, (unsigned long long)s_stalls, unsigned(ps3_sound_gaps()));
     const auto ms = [](uint32_t v) { return double(v) / 79800.0; };
     {
-        uint32_t left = 0, first[4], single = 0; spu_vtx_health(&left, first, &single);
-        ps3_log("[gx] SPUs: %u transfers left out (first: %s %05x and %08x, %u bytes), %u points fetched one by one\n", unsigned(left), first[0] ? "from" : "to", unsigned(first[1]), unsigned(first[2]), unsigned(first[3]), unsigned(single));
+        uint32_t left = 0, first[4], single = 0, odd = 0; spu_vtx_health(&left, first, &single, &odd);
+        ps3_log("[gx] SPUs: %u transfers left out (first: %s %05x and %08x, %u bytes), %u points fetched one by one, %u of them not at a multiple of 16\n", unsigned(left), first[0] ? "from" : "to", unsigned(first[1]), unsigned(first[2]), unsigned(first[3]), unsigned(single), unsigned(odd));
     }
     ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
         ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);

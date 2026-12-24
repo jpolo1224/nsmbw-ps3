@@ -55,7 +55,7 @@ static inline uint32_t dec_since(uint32_t t0) { return (t0 - dec_now()) & 0xFFFF
 
 /* A transfer the MFC does not take stops all SPUs of the group for good, so
  * none is sent: it is left out, counted, and the first one goes to the log. */
-static uint32_t st_bad, st_bad_first[4], st_gather_all;
+static uint32_t st_bad, st_bad_first[4], st_gather_all, st_gather_odd;
 static int dma_legal(const void *ls, uint64_t ea, uint32_t size, uint32_t put)
 {
     if ((((uint32_t)(uintptr_t)ls | (uint32_t)ea | size) & 15u) == 0 &&
@@ -174,7 +174,7 @@ static void publish_stats(void)
     w[5] = st_total;
     w[6] = st_gather; w[7] = st_gjobs;
     w[8] = st_bad; w[9] = st_bad_first[0]; w[10] = st_bad_first[1]; w[11] = st_bad_first[2]; w[12] = st_bad_first[3];
-    w[13] = st_gather_all;
+    w[13] = st_gather_all; w[14] = st_gather_odd;
     dma_put(stat_out, g_ring + SPU_OFF_HB + g_id * SPU_LINE, SPU_LINE, TAG_OUT);
     dma_wait(TAG_OUT);
     /* Per-window, not cumulative: a running total divided by a running job
@@ -459,7 +459,7 @@ static void decode_vertex(const SpuVtxJob *j, const uint8_t *vp, float *ov, int 
                         at->stride, TAG_IN);
                 dma_wait(TAG_IN);
                 src = elem_buf + skew;
-                st_gather++; st_gather_all++;
+                st_gather++; st_gather_all++; st_gather_odd += (((uint32_t)at->array_ea + ((uint32_t)local_base[a] + idx) * at->stride) & 15u) != 0;
             } else {
                 src = window_buf + window_off[a] + idx * at->stride;
             }

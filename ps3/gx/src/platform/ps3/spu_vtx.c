@@ -151,16 +151,16 @@ int spu_vtx_consumer_stats(unsigned i, u32 *w8)
 }
 
 /* What the SPUs say about themselves since the start, for the log. */
-void spu_vtx_health(u32 *left_out, u32 *first4, u32 *one_by_one)
+void spu_vtx_health(u32 *left_out, u32 *first4, u32 *one_by_one, u32 *odd)
 {
     u32 i, k;
-    *left_out = *one_by_one = 0;
+    *left_out = *one_by_one = *odd = 0;
     for (k = 0; k < 4; k++) first4[k] = 0;
     if (!s_ring) return;
     for (i = 0; i < s_nspu; i++) {
         volatile u32 *w = (volatile u32 *)(s_ring + SPU_OFF_HB + i * SPU_LINE);
         if (w[8] && !*left_out) for (k = 0; k < 4; k++) first4[k] = w[9 + k];
-        *left_out += w[8]; *one_by_one += w[13];
+        *left_out += w[8]; *one_by_one += w[13]; *odd += w[14];
     }
 }
 /* The jobs the SPUs are at when they do not go on: once, for the log. */
