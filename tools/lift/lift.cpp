@@ -426,8 +426,8 @@ void Lift::run() {
             break;
         case 4: {
             if (i.x == 1014) { trap("dcbz_l"); break; }
-            unsigned x6 = i.x & 63; if (x6 == 6 && !(w >> 7 & 7) && i.a && i.a != 2 && i.b != 2 && !close(i.a) && !close(i.b) && (!emit || room(3))) {  // two floats at the sum of two registers
-                E(Xf(31, 2, i.a, i.b, 266)); E(clr(2, 2)); const bool one = w >> 10 & 1;
+            unsigned x6 = i.x & 63; if (x6 == 6 && !(w >> 7 & 7) && i.a != 2 && i.b != 2 && !(i.a && close(i.a)) && !close(i.b) && (!emit || room(3))) {  // two floats at the sum of two registers
+                if (i.a) { E(Xf(31, 2, i.a, i.b, 266)); E(clr(2, 2)); } else E(clr(2, i.b)); const bool one = w >> 10 & 1;
                 if (emit) { forget(i.d); leave(i.d); if (wants) { int t = take(); E(one ? Df(48, t, 13, ctx::ONE) : Df(48, t, 2, 4)); E(Df(48, i.d, 2, 0)); becomes(i.d, t); } else E(Df(48, i.d, 2, 0)); }
                 note("packed load made"); break;
             }
