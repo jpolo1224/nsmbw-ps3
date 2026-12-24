@@ -3,11 +3,43 @@
 // port's NSMBW_DEBUG_WARP.
 #include "ps3_runtime.h"
 #include "memory.h"
+#include "abi_bridge.h"
 #include "nsmbw_va.h"
 #include <cstdio>
 
 extern uint32_t g_ps3Scene;
+
+// debug/effect.txt has names of the game's effects, each with a number of pictures: "Wm_ob_starcoinget 20" plays that one
+// where Mario is every 20 pictures of a level, for finding out what an effect costs
+static void testEffects() {
+    static struct { char name[48]; unsigned every; } s_list[8];
+    static int s_count = -1; static unsigned s_picture;
+    if (g_ps3Scene != 5) { s_count = -1; s_picture = 0; return; }
+    if (s_count < 0) {
+        s_count = 0;
+        if (FILE* f = std::fopen(PS3_USRDIR "/debug/effect.txt", "r")) {
+            while (s_count < 8 && std::fscanf(f, "%47s %u", s_list[s_count].name, &s_list[s_count].every) == 2) s_count++;
+            std::fclose(f);
+            ps3_log("[test] %d effects are played over and over\n", s_count);
+        }
+    }
+    if (!s_count || !(++s_picture / 1200 & 1)) return;  // twenty seconds without, twenty with
+    CpuContext* c = CurrentCpuContext(); if (!c) return;
+    const CpuContext saved = *c;
+    c->gpr[3] = 0; InvokeIndirectCpu(NSMBW_VA(0x8005F900u), c);  // the first player
+    const uint32_t player = c->gpr[3];
+    for (int i = 0; i < s_count && player; i++) {
+        if (!s_list[i].every || s_picture % s_list[i].every) continue;
+        const uint32_t at = 0x80001800u + 64 * i;  // the Wii's own programs leave this unused
+        for (int k = 0; k < 48; k++) Memory::Write8(at + k, uint8_t(s_list[i].name[k]));
+        *c = saved;
+        c->gpr[3] = at; c->gpr[4] = 0; c->gpr[5] = player + 0xAC; c->gpr[6] = 0; c->gpr[7] = 0;
+        InvokeIndirectCpu(0x8016C890u, c);  // mEf::createEffect
+    }
+    *c = saved;
+}
 extern "C" void ps3_test_levels() {  // once a picture
+    testEffects();
     static bool done;
     uint32_t next = 0; Memory::TryRead32(NSMBW_VA(0x80428A40u), next); next >>= 16;
     if (g_ps3Scene != 3 || next != 7) { if (g_ps3Scene == 3) done = false; return; }  // from the map (3) to a level's title card (7)
