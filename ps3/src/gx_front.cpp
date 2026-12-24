@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 uint32_t ps3_sound_gaps();
+extern "C" volatile int rsx_hold_flips;
 extern "C" {
 void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one, uint32_t* odd);
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
@@ -336,6 +337,10 @@ void housekeeping() {
     const uint64_t t = ticks();
     if (t - last < 79800000u / 60) return;
     last = t; sysUtilCheckCallback();
+    {   // debug/ps_menu.txt: as if the PS button's menu were open for six seconds out of every twenty, holding the screen
+        static int test = -1; static uint64_t from; if (test < 0) { FILE* f = std::fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/ps_menu.txt", "r"); test = f != nullptr; if (f) std::fclose(f); from = t; }
+        if (test) { const bool open = (t - from) / 79800000u % 20 >= 14; if (open != s_menu) { ps3_log("[ps3] the test menu %s\n", open ? "opens" : "closes"); s_menu = open; rsx_hold_flips = open; } }
+    }
     if (t - report < 79800000ull * 10) return;
     const uint64_t frames = mkw_renderer_frames(); static char text[4096];
     ps3_log("[gx] %.1f pictures a second, %llu drawn, %llu lists, %llu unknown, %llu waits for room, %u gaps in the sound\n", report ? double(frames - shown) * 79800000.0 / double(t - report) : 0.0,
@@ -376,6 +381,7 @@ void housekeeping() {
         std::memcpy(before, c, sizeof c); countN = now[3];
     }
     { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
+    ps3_disc_report();
     s_slow = {}; s_over20 = s_over30 = 0;
     if (!std::remove("/dev_hdd0/game/NSMBPS301/USRDIR/debug/light.txt")) g_light_report = 1;
     static unsigned reports;

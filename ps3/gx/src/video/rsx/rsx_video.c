@@ -188,9 +188,11 @@ static void flip_done(void)
     if (s_vblank_irqs != s_flip_issued_at && !s_late_old) flip_next();
 }
 
+volatile int rsx_hold_flips; static volatile int s_held_done;     /* only for debug/ps_menu.txt */
 static void rsx_flip_handler(const u32 head)
 {
     (void)head;
+    if (rsx_hold_flips) { s_held_done = 1; return; }
     if (s_late_flips) { s_late_done = 1u; return; }
     flip_done();
 }
@@ -202,6 +204,7 @@ static void rsx_vblank_handler(const u32 head)
     s_vblank_irqs++;
     if (!s_vblank_first) { s_vblank_first = s_vblank_last; s_vblank_from = s_vblank_irqs; }
     lag_observe();
+    if (s_held_done && !rsx_hold_flips) { s_held_done = 0; flip_done(); }
     flip_next();
     if (s_late_done) { s_late_done = 0u; flip_done(); }
 }

@@ -32,7 +32,21 @@ struct ConsoleRandom : CryptoPP::RandomNumberGenerator {
 patch("runtime/include/memory.h", "memory.h", ("kMem2Size = 128u * 1024u * 1024u;", "kMem2Size = 64u * 1024u * 1024u;"))
 # The disc's list of files: the plain way to shorten a path. The other one asks the console about every folder of every path
 patch("runtime/src/hle/storage/dvd.cpp", os.path.join(port, "runtime/src/hle/storage/dvd.cpp"),
-    ("const fs::path relative = fs::relative(entry.path(), root, entryEc);", "const fs::path relative = entry.path().lexically_relative(root);"))
+    ("const fs::path relative = fs::relative(entry.path(), root, entryEc);", "const fs::path relative = entry.path().lexically_relative(root);"),
+    # and its files are read by ps3/src/disc_ahead.cpp, which has the music ready before it is asked for
+    ("#include <optional>\n", """#include <optional>
+int ps3_disc_read(const char* path, uint64_t offset, uint32_t length, uint8_t* to);
+namespace DvdReadContract {
+static bool Ps3ReadExact(const std::filesystem::path& path, uint64_t offset, uint32_t length, std::vector<uint8_t>& destination, HostReadFailure& failure) {
+    std::vector<uint8_t> all(length);
+    const int r = ps3_disc_read(path.c_str(), offset, length, all.data());
+    failure = r == 0 ? HostReadFailure::None : r == 1 ? HostReadFailure::MissingFile : r == 2 ? HostReadFailure::BadOffset : HostReadFailure::ShortRead;
+    if (r) return false;
+    destination = std::move(all); return true;
+}
+}
+#define ReadExact Ps3ReadExact
+"""))
 # A transfer from the serial port clears the buffer it is given: at the game's own address, not at the PC's copy of it
 patch("runtime/src/hle/exi.cpp", os.path.join(port, "runtime/src/hle/exi.cpp"),
     ("std::memset(MKW_FLAT_GUEST_BASE + mar, 0, length);", "if (uint8_t* p = MemoryInline::GetPointerFast(mar | 0x80000000u, length)) std::memset(p, 0, length);"))
