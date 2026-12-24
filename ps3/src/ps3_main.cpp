@@ -141,7 +141,9 @@ int main() {
     setenv("HOME", PS3_USRDIR, 1);
     setenv("RECOMPLAUNCHER_DATA", PS3_USRDIR "/data", 1);  // where the port keeps its settings and saves
     mkdir(PS3_USRDIR "/data", 0777);
-    if (FILE* f = fopen(PS3_USRDIR "/data/Config.toml", "wx")) { fputs("[paths]\ndvd_root = \"" PS3_USRDIR "/disc\"\n", f); fclose(f); }
+    // only if there is none: this library takes "wx" for "w", which emptied the player's settings at every start
+    struct stat has; const bool settings = !stat(PS3_USRDIR "/data/Config.toml", &has) && has.st_size > 0;
+    if (FILE* f = settings ? nullptr : fopen(PS3_USRDIR "/data/Config.toml", "w")) { fputs("[paths]\ndvd_root = \"" PS3_USRDIR "/disc\"\n", f); fclose(f); }
     ps3_log("[ps3] New Super Mario Bros. Wii for PS3\n");
     nsmbw_layout_patch::Register();  // the Options button in the game's own pause window
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
