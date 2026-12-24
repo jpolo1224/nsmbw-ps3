@@ -691,7 +691,7 @@ static float efb_sy(void) { return (float)g_rsx.height / (float)s_efb_h; }
  * lay past a picture's first 32 or 64 pixels came out black on copying, unless
  * it began at a high power of two. So these rows keep a whole power of two to
  * the column, at any size of the picture, as they had at 720p. */
-static float efb_sx_at(int y) { return y < s_efb_h ? efb_sx() : g_rsx.width >= 1280u ? 2.0f : 1.0f; }
+static float efb_sx_at(int y) { return y < s_efb_h ? efb_sx() : g_rsx.height >= 720u ? 2.0f : 1.0f; }
 
 /* ------------------------------------------------------------------ */
 /* Viewport and scissor                                                 */

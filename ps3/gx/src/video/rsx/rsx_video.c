@@ -789,6 +789,38 @@ static void rsx_change_size(int lines)
     LOG_INFO(LOG_CORE, "rsx: drawn in %ux%u from now on (%x)", (unsigned)g_rsx.width, (unsigned)g_rsx.height, (unsigned)rc);
 }
 
+/* A picture the RSX has no time for is drawn with fewer columns and stretched
+ * to the screen, until it has time again: a big effect costs a little sharpness
+ * for a moment instead of dropped pictures. Only the columns drawn change; the
+ * surfaces, their tiles and zcull stay as they are.
+ * debug/narrow.txt holds a number of eighths, for tests. */
+volatile u32 g_rsx_last_behind;     /* ticks from a picture's last command to its end, for the latest one */
+u32 g_narrow_pictures, g_narrow_changes;
+static void fit_width(void)
+{
+    static u32 eighths = 8, late, early, seen;
+    static int test = -1;
+    extern u32 g_rsx_behind_count;
+    const u32 full = g_rsx.efb_width, took = g_rsx_last_behind, least = g_rsx.height >= 1080u ? 5u : 6u;
+
+    if (test < 0) {
+        FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/narrow.txt", "r");
+        test = 0;
+        if (f) { if (fscanf(f, "%d", &test) != 1 || test < 4 || test > 8) test = 0; fclose(f); }
+    }
+    if (!g_rsx.efb || g_rsx.height < 720u) return;
+    if (test) eighths = (u32)test;
+    else if (g_rsx_behind_count != seen) {
+        seen = g_rsx_behind_count;
+        late  = took > 79800u * 31u / 2u ? late + 1u : 0u;
+        early = eighths < 8u && took * (eighths + 1u) / eighths < 79800u * 13u ? early + 1u : 0u;
+        if (late >= 2u && eighths > least) { eighths--; late = 0; g_narrow_changes++; }
+        else if (early >= 60u) { eighths++; early = 0; g_narrow_changes++; }
+    }
+    g_rsx.width = (full * eighths / 8u) & ~7u;
+    if (eighths < 8u) g_narrow_pictures++;
+}
+
 static int s_out_wide = 1;      /* the screen is 16:9 */
 
 int rsx_video_init(void)
@@ -1597,6 +1629,7 @@ void rsx_frame_begin(void)
         return;
     if (g_rsx.efb && ps3_picture_height() != s_drawn_lines)
         rsx_change_size(ps3_picture_height());
+    fit_width();
 
     memset(&s, 0, sizeof s);
     /* GCM_SURFACE_TYPE_LINEAR (1), *not* GCM_TEXTURE_LINEAR (2). The texture
@@ -2145,6 +2178,7 @@ static void lag_observe(void)
         return;
     now = timebase();
     s_lag_ms = (double)(now - s_lag_queued_tb[done % LAG_SLOTS]) / 79800.0;
+    g_rsx_last_behind = (u32)(now - s_lag_queued_tb[done % LAG_SLOTS]);
     g_rsx_behind_ticks += now - s_lag_queued_tb[done % LAG_SLOTS]; g_rsx_behind_count++;
     if (now - s_lag_queued_tb[done % LAG_SLOTS] > 79800u * 14u) g_rsx_behind_long++;
     if (s_lag_seen_tb)
