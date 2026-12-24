@@ -92,7 +92,9 @@ void ps3_start_runtime() {
 void ps3_start_shared_block() {
     std::memset(reinterpret_cast<void*>(uintptr_t(CTX)), 0, 0xD00);
     at<uint32_t>(HLE) = entry(ps3_hle_entry); at<uint32_t>(TRAP) = entry(ps3_trap_entry);
-    at<uint32_t>(FIFO) = uint32_t(uintptr_t(s_fifo)); at<float>(ONE) = 1.0f; at<uint32_t>(MSR) = 0x8000u | 0x2000u | 0x30u;
+    at<uint32_t>(FIFO) = uint32_t(uintptr_t(s_fifo)); at<float>(ONE) = 1.0f; {   // the ends of the packed numbers' ranges (tools/lift/lift.h: LIMIT)
+        static const float limit[8] = {255.0f, 0.0f, 65535.0f, 0.0f, 127.0f, -128.0f, 32767.0f, -32768.0f}; for (int i = 0; i < 8; i++) at<float>(CTX + 0x160 + 4 * i) = limit[i]; }
+     at<uint32_t>(MSR) = 0x8000u | 0x2000u | 0x30u;
     at<uint32_t>(HOST_TOC) = uint32_t(ps3_r2()); at<uint32_t>(HOST_TLS) = uint32_t(ps3_r13());
 }
 
@@ -159,6 +161,10 @@ static void pack(uint32_t a, double v, unsigned type, int scale) {
 }
 static void paired(CpuContext* c, uint32_t a, unsigned reg, unsigned g, bool one, bool load) {
     const uint32_t q = s_gqr[g] ? at<uint32_t>(s_gqr[g]) : 0;
+    {   // tools/lift/lift.cpp counts on these never changing
+        static const uint32_t usual[8] = {0, 0, 0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u, 0, 0}; static uint32_t told;
+        if (g >= 2 && g <= 5 && q != usual[g] && told++ < 20) ps3_log("[ps3] packed numbers of form %u are %08x\n", g, q);
+    }
     const unsigned type = load ? q >> 16 & 7 : q & 7, step = type < 4 ? 4 : type & 1 ? 2 : 1;
     const int scale = int32_t((load ? q >> 24 : q >> 8) << 26) >> 26;
     double& second = at<double>(PS1 + 8 * reg);
