@@ -29,7 +29,7 @@ extern "C" const uint8_t ps3_game_code[];
 extern "C" [[noreturn]] void ps3_not_a_place(uint32_t target, CpuContext* ctx);
 inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
     // every place the game can be entered at holds the address of its rewritten code
-    if ((target & 3) || !MemoryInline::Mapped(target, 4) || *reinterpret_cast<const uint32_t*>(uintptr_t(target)) - uint32_t(uintptr_t(ps3_game_code)) >= 0x800000u) ps3_not_a_place(target, ctx);
+    if ((target & 3) || !MemoryInline::Mapped(target, 4) || *reinterpret_cast<const uint32_t*>(uintptr_t(target)) - uint32_t(uintptr_t(ps3_game_code)) >= 0x1000000u) ps3_not_a_place(target, ctx);
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     if (TryGetCpuContext() == cpu) { ps3_call_game(target, cpu); return; }
     CpuContextScope scope(cpu);
