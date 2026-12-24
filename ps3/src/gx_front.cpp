@@ -216,7 +216,7 @@ void skipPicture() {
     s_skip.at = t; s_skip.idle = s_idle; s_skip.flip = g_flip_wait_ticks;
     s_skip.same = (s_skip.hash == s_skip.wasHash[0] || s_skip.hash == s_skip.wasHash[1]) && s_skip.copies == s_skip.wereCopies ? s_skip.same + 1 : 0;
     s_skip.wasHash[1] = s_skip.wasHash[0]; s_skip.wasHash[0] = s_skip.hash; s_skip.wereCopies = s_skip.copies; s_skip.hash = 0; s_skip.copies = 0;
-    s_skip.late += took - refresh;
+    s_skip.late += took - refresh * 51 / 50;  // two clocks are never quite the same
     if (s_skip.late < 0) s_skip.late = 0;
     if (s_skip.late > refresh * 2) s_skip.late = refresh * 2;
     if (s_skip.now) s_skip.count++;
