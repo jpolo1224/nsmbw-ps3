@@ -71,6 +71,26 @@ static u32 ps1_writes(u32 w) {
     return 0;
 }
 
+// which floats an instruction reads and writes
+static u32 f_reads(u32 w) {
+    D i(w); u32 A = 1u << i.a, B = 1u << i.b, C = 1u << i.c, X = 1u << i.d; int x5 = i.x & 31, x6 = i.x & 63;
+    if (i.op >= 52 && i.op <= 55) return X; if (i.op == 60 || i.op == 61) return X;
+    if (i.op == 31) return i.x == 663 || i.x == 695 || i.x == 727 || i.x == 759 || i.x == 983 ? X : 0;
+    if (i.op == 4) { if (i.x == 1014 || x6 == 6 || x6 == 38) return 0; if (x6 == 7 || x6 == 39) return X; 
+        switch (x5) { case 18: case 20: case 21: return A | B; case 23: case 28: case 29: case 30: case 31: case 14: return A | B | C; case 24: case 26: return B; case 25: case 11: case 12: return A | C; case 10: case 13: return A; case 15: return A | B; }
+        switch (i.x) { case 0: case 32: case 528: return A | B; case 40: case 72: case 136: case 264: case 592: return B; case 560: return A; case 64: case 96: case 624: return 0; } return A | B | C; }
+    if (i.op == 59 || i.op == 63) return i.op == 63 && (i.x == 583 || i.x == 70 || i.x == 38 || i.x == 134 || i.x == 64) ? 0 : i.op == 63 && (x5 == 12 || x5 == 14 || x5 == 15 || x5 == 8 || x5 == 7) ? B : x5 == 0 || x5 == 18 || x5 == 20 || x5 == 21 ? A | B : x5 == 22 || x5 == 24 || x5 == 26 ? B : x5 == 25 ? A | C : A | B | C;
+    return 0;
+}
+u32 f_writes(u32 w) {
+    D i(w); u32 X = 1u << i.d; int x6 = i.x & 63;
+    if (i.op >= 48 && i.op <= 51) return X; if (i.op == 56 || i.op == 57 || i.op == 59) return X;
+    if (i.op == 31) return i.x == 535 || i.x == 567 || i.x == 599 || i.x == 631 ? X : 0;
+    if (i.op == 4) return i.x == 1014 || x6 == 7 || x6 == 39 || i.x == 0 || i.x == 32 || i.x == 64 || i.x == 96 ? 0 : X;
+    if (i.op == 63) return i.x == 0 || i.x == 32 || i.x == 64 || i.x == 711 || i.x == 70 || i.x == 38 || i.x == 134 ? 0 : X;
+    return 0;
+}
+
 void Lift::run() {
     using game::be32;
     index.assign(mem.size() / 4, -1);
@@ -127,6 +147,71 @@ void Lift::run() {
         }
     }
 
+    // ---- the floats (lower half) and second halves (upper half) that are still needed
+    typedef uint64_t u64; const u64 ALL = ~0ull, KEPT = 0xFFFFC000FFFFC000ull, ARGS = 0x3FFEull;
+    // a function that changes a second half its caller counts on puts it back itself, straight to memory (save): at its end
+    // none of these is waiting in a float
+    const u64 LEFT = 0xFFFFC000ull;
+    vector<u64> fin(N, 0), fout(N, 0);
+    // small functions without a jump that set no float (they save registers, say): what the caller has in floats is still
+    // there afterwards, and has to stay there. And functions like printf save the floats they may have been given.
+    vector<char> quiet(N, 0), maybe(N, 0);
+    for (int k = 0; k < N; k++) {
+        if (ins[k].w >> 16 == 0x4086u) for (int q = 1; q <= 16 && k + q < N; q++) { D i(ins[k + q].w); if (i.op == 54 && i.a == 1 && i.d >= 1 && i.d <= 8) maybe[k + q] = 1; }
+        if (target[k] < 0 || !(ins[k].w & 1)) continue;
+        for (int q = target[k], n = 0; n < 64 && q < N; q++, n++) { const u32 w = ins[q].w; D i(w); if (w == 0x4E800020u) { quiet[target[k]] = 1; quiet[q] = 2; break; } if (i.op == 18 || i.op == 16 || i.op == 17 || i.op == 19 || (f_writes(w) && !save[q]) || hle.count(ins[q].at)) break; }
+    }
+    // where a jump through a table can go: the places in the same function that are reached from elsewhere (or another
+    // function altogether, with its arguments)
+    std::map<int, vector<int>> table;
+    auto begins = [&](int k) { D i(ins[k].w); return i.op == 37 && i.d == 1 && i.a == 1; };
+    for (int k = 0; k < N; k++) { D i(ins[k].w); if (i.op != 19 || i.x != 528 || ins[k].w & 1) continue;
+        auto& t = table[k];
+        for (int q = k + 1; q < N && !begins(q); q++) if (entry[q]) t.push_back(q);
+        for (int q = k; q >= 0; q--) { if (entry[q]) t.push_back(q); if (begins(q)) break; } }
+    // code from which no instruction with a float can be reached, up to the return
+    vector<char> floats_near(N, 0);
+    for (bool more = true; more;) {
+        more = false;
+        for (int k = N - 1; k >= 0; k--) if (!floats_near[k]) {
+            const u32 w = ins[k].w; D i(w); const bool link = w & 1, reg = i.op == 19 && (i.x == 16 || i.x == 528), jump = i.op == 18 || i.op == 16 || reg, always = i.op == 18 || ((i.op == 16 || reg) && (i.d & 20) == 20);
+            bool f = f_reads(w) || f_writes(w) || hle.count(ins[k].at) || i.op == 17 || (i.op == 19 && i.x == 50) || (reg && (link || i.x == 528)) || (jump && !reg && (target[k] < 0 || floats_near[target[k]]));
+            if (!(jump && always && !link)) f |= k + 1 >= N || ins[k + 1].at != ins[k].at + 4 || floats_near[k + 1];
+            if (f) floats_near[k] = 1, more = true;
+        }
+    }
+    auto needed = [&](bool sure, u64 back) {  // sure: whatever is not known counts as needed. back: what is read after a call
+        fill(fin.begin(), fin.end(), 0); const u64 dark = sure ? ALL : 0;
+        for (bool more = true; more;) {
+            more = false;
+            for (int k = N - 1; k >= 0; k--) {
+                const u32 w = ins[k].w; D i(w); const bool link = w & 1, reg = i.op == 19 && (i.x == 16 || i.x == 528), jump = i.op == 18 || i.op == 16 || reg, always = i.op == 18 || ((i.op == 16 || reg) && (i.d & 20) == 20);
+                const u64 next = k + 1 < N && ins[k + 1].at == ins[k].at + 4 ? fin[k + 1] : dark; u64 o;
+                if (jump && link) { o = (reg ? (sure ? ARGS : 0) : target[k] >= 0 ? fin[target[k]] & (quiet[target[k]] == 1 ? ALL : ~KEPT) : dark) | (next & (KEPT | back));  // that a function saves what it has to keep does not mean that we need it
+                    if (!always || (target[k] >= 0 && (quiet[target[k]] == 1 || !floats_near[target[k]]))) o |= next; else if (!sure && (next & ~KEPT & ~back)) { back |= next & ~KEPT; more = true; } }
+                else if (jump) {
+                    if (!reg) o = target[k] >= 0 ? fin[target[k]] : dark;
+                    else if (i.x == 16) o = (sure ? quiet[k] == 2 ? ALL : LEFT : 0) | back;
+                    else { o = sure ? ARGS | LEFT : 0; for (int t : table[k]) o |= fin[t]; }
+                    if (!always) o |= next; }
+                else o = i.op == 19 && i.x == 50 ? dark : next;
+                fout[k] = o;
+                u64 r = save[k] ? (i.op >= 60 ? u64(1u << i.d) << 32 : 0) : (!sure && maybe[k] ? 0 : f_reads(w)) | u64(ps1_reads(w) & ~(!sure && i.op == 4 && (i.x & 31) == 10 && i.c == i.d ? 1u << i.d : 0)) << 32, x = save[k] ? (i.op < 60 ? u64(1u << i.d) << 32 : 0) : f_writes(w) | u64(ps1_writes(w)) << 32;
+                u64 v = (o & ~x) | r; if (sure && hle.count(ins[k].at)) v = ARGS | LEFT;
+                if (v != fin[k]) { fin[k] = v; more = true; }
+            }
+        }
+        return back;
+    };
+    const u64 back = needed(false, 2); needed(true, back); after_call = u32(back); after_call2 = u32(back >> 32);
+    flive.resize(N); for (int k = 0; k < N; k++) flive[k] = u32(fout[k]);
+
+    // ---- second halves held in floats that nobody needs at the time, instead of in memory: a PS3 waits long for
+    // something that was only just written. Only within a run of instructions without a jump.
+    const bool counting = getenv("LIFT_COUNT") != nullptr;
+    int half[32]; u32 dirty = 0, busy = 0; fill(half, half + 32, -1);
+    bool r2fifo = false, fifo_now = false; int fifo_at = 0;  // r2 holds the place in the graphics fifo, this much behind
+
     // A register whose value got lost on the way (a jump through a table, say): the nearest instruction above that sets it
     // tells when it is the upper half of a hardware address. 0: it is not.
     std::map<std::pair<int, int>, u32> above;
@@ -163,7 +248,34 @@ void Lift::run() {
         auto sure = [&](int r) { return s.strict >> r & 1; };
         auto setv = [&](int r, u32 v, bool c) { set(r, c); s.known |= 1u << r; s.val[r] = v; };
         auto need = [&](int r) { if (!isclean(r)) { E(clr(r, r)); note("address cleared"); s.clean |= 1u << r; s.strict |= 1u << r; } };
+        // -- floats of ours
+        const u32 fr = f_reads(w), fw = f_writes(w), guest = u32(fin[k]) | u32(fout[k]) | fr | fw, wanted = u32(fin[k] >> 32) | u32(fout[k] >> 32); busy = 0;
+        auto held = [&] { u32 m = 0; for (int r = 0; r < 32; r++) if (half[r] >= 0) m |= 1u << half[r]; return m; };
+        auto putback = [&](int r) { if (half[r] >= 0 && dirty >> r & 1 && wanted >> r & 1) { E(stfd(half[r], ctx::PS1 + 8 * r)); note("second half to memory"); } dirty &= ~(1u << r); };
+        auto forget = [&](int r) { half[r] = -1; dirty &= ~(1u << r); };
+        auto flush = [&] { if (!emit) return; for (int r = 0; r < 32; r++) { putback(r); half[r] = -1; } };
+        auto room = [&](int n) { return emit && __builtin_popcount(~guest) >= n; };
+        auto take = [&]() -> int {
+            u32 m = ~guest & ~busy & ~held(); int t = -1;
+            if (m) t = __builtin_ctz(m); else { m = ~guest & ~busy; if (!m) { bad("no float left"); return 0; } t = __builtin_ctz(m); for (int r = 0; r < 32; r++) if (half[r] == t) { putback(r); half[r] = -1; } }
+            busy |= 1u << t; return t;
+        };
+        // before the game's own float q changes: whoever's second half was the same number gets it elsewhere
+        auto leave = [&](int q, int but = -1) {
+            if (!emit) return; int t = -1;
+            for (int r = 0; r < 32; r++) if (half[r] == q && r != but) {
+                if (!(wanted >> r & 1)) { forget(r); continue; }
+                if (t < 0 && (~guest & ~busy & ~held())) { t = take(); E(fmr(t, q)); }
+                if (t >= 0) half[r] = t; else { putback(r); half[r] = -1; }
+            }
+        };
+        auto H = [&](int r) { if (half[r] < 0) { int t = take(); E(lfd(t, ctx::PS1 + 8 * r)); half[r] = t; dirty &= ~(1u << r); note("second half from memory"); } busy |= 1u << half[r]; return half[r]; };
+        auto becomes = [&](int r, int t) { half[r] = t; dirty |= 1u << r; };
+        const bool wants = u32(fout[k] >> 32) >> i.d & 1;
+        if (emit && (i.op == 18 || i.op == 16 || (i.op == 19 && (i.x == 16 || i.x == 528 || i.x == 50)))) flush();
+        if (emit && i.op != 4) { if (!save[k] && ps1_writes(w)) forget(i.d); if (!save[k] && fw) leave(i.d); }
         auto trap = [&](const char* why) {
+            flush();
             bad(why); if (emit) { traps.push_back({pc, w}); E(mfs(2, 8)); E(st(2, ctx::LR)); E(Df(32, 2, 13, ctx::TRAP)); E(mts(2, 8)); E(Df(14, 2, 0, int(traps.size()) - 1)); E(0x4E800021); E(ld(2, ctx::LR)); E(mts(2, 8)); }
         };
         auto uses2 = [&](unsigned r) { if (r == 2) { E(Df(14, 2, 13, SDA2_OFF)); } };
@@ -175,10 +287,11 @@ void Lift::run() {
             if (a != 1) need(a);
             return a;
         };
-        auto single = [&](int d) { if (live[k] >> d & 1) { E(stfd(d, ctx::PS1 + 8 * d)); note("second half filled"); } };
+        auto single = [&](int d) { if (emit) { if (wants) becomes(d, d); else forget(d); } (void)live; };
         // floats go to the graphics fifo as whole numbers: it is packed, and a PS3 stops at a float that is not at a multiple of 4
-        auto floats = [&](int n) { E(st(31, ctx::SPILL + 8)); E(Df(32, 2, 13, ctx::FIFO)); for (int q = 0; q < n; q++) { E(Df(32, 31, 13, ctx::SPILL + 4 * q)); E(Df(36, 31, 2, 4 * q)); }
-            E(ld(31, ctx::SPILL + 8)); E(Df(14, 2, 2, 4 * n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo floats"); };
+        auto place = [&] { if (!emit) return; fifo_now = true; if (!r2fifo) { E(Df(32, 2, 13, ctx::FIFO)); r2fifo = true; fifo_at = 0; } };
+        auto floats = [&](int n) { if (!emit) return; E(st(31, ctx::SPILL + 8)); place(); for (int q = 0; q < n; q++) { E(Df(32, 31, 13, ctx::SPILL + 4 * q)); E(Df(36, 31, 2, fifo_at + 4 * q)); }
+            E(ld(31, ctx::SPILL + 8)); fifo_at += 4 * n; note("graphics fifo floats"); };
         auto fifo = [&](unsigned a, int d) { return a && s.known >> a & 1 && (s.val[a] + d & 0xFFFFFF00u) == 0xCC008000u; };
         // the hardware's registers, and memory as seen without the cache: neither is at these addresses on a PS3
         auto close = [&](unsigned r) { return r != 2 && r != 13 && (s.near >> r & 1 || (s.known >> r & 1 && s.val[r] >> 25 == 0xCC000000u >> 25)); };
@@ -248,13 +361,14 @@ void Lift::run() {
         case 32: case 33: case 34: case 35: case 40: case 41: case 42: case 43: case 48: case 49: case 50: case 51: {
             if (hw(i.a, i.imm)) { hwtrap(i.a); if (i.op & 1) { set(i.a, true, true); sum_to = i.a; } if (i.op < 48) set(i.d, true, true); break; }
             bool up = i.op & 1, fl = i.op >= 48; int d = i.imm; bool skip = !fl && (i.d == 2 || i.d == 13); if (skip) { note("base register kept"); break; }
-            int b = base(i.a, d); E(Df(i.op, i.d, b, d)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } }
+            const bool lha = i.op == 42 || i.op == 43;
+            int b = base(i.a, d); E(Df(lha ? i.op - 2 : i.op, i.d, b, d)); if (lha) E(Xf(31, i.d, i.d, 0, 922)); if (up) { bool c = isclean(i.a); u32 kn = s.known >> i.a & 1, v = s.val[i.a] + d; set(i.a, c); if (kn) { s.known |= 1u << i.a; s.val[i.a] = v; } }
             if (!fl) { bool h = i.op == 32 && holds(fixed(i.a, i.imm)); set(i.d, true, i.op < 42); if (h) s.near |= 1u << i.d; } else if (i.op < 50) single(i.d); break; }
         case 36: case 37: case 38: case 39: case 44: case 45: case 52: case 53: case 54: case 55: {
             int d = i.imm; bool up = i.op & 1;
             if (fifo(i.a, d) && i.op == 54) bad("double to the fifo");
             if (fifo(i.a, d) && i.op == 52) { E(Df(52, i.d, 13, ctx::SPILL)); floats(1); break; }
-            if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); E(Df(32, 2, 13, ctx::FIFO)); E(Df(i.op, i.d, 2, 0)); E(Df(14, 2, 2, n)); E(Df(36, 2, 13, ctx::FIFO)); note("graphics fifo"); break; }
+            if (fifo(i.a, d)) { int n = i.op == 38 ? 1 : i.op == 44 ? 2 : 4; if (up) bad("fifo store with update"); if (i.d == 2 && i.op < 48) bad("r2 stored"); if (emit) { place(); E(Df(i.op, i.d, 2, fifo_at)); fifo_at += n; } note("graphics fifo"); break; }
             if (hw(i.a, d)) { hwtrap(i.a); if (up) { set(i.a, true, true); sum_to = i.a; } break; }
             if (i.op == 36 && close(i.d)) if (u32 e = fixed(i.a, d)) grew |= keeps.insert(e).second;
             if (i.op < 48 && i.d == 2) { if (i.a == 2 || up) bad("r2 stored"); int b = base(i.a, d); uses2(2); E(Df(i.op, 2, b, d)); break; }
@@ -263,14 +377,41 @@ void Lift::run() {
         case 47: { int d = i.imm, b = base(i.a, d); if (i.d <= 2) uses2(2); E(Df(47, i.d, b, d)); break; }
         case 56: case 57: case 60: case 61: {
             int d = int(w << 20) >> 20, g = w >> 12 & 7, one = w >> 15 & 1; bool up = i.op & 1, ldq = i.op < 60;
-            if (save[k]) { E(ldq ? Df(58, 2, 1, d) : ld(2, ctx::PS1 + 8 * i.d)); E(ldq ? st(2, ctx::PS1 + 8 * i.d) : Df(62, 2, 1, d)); note("whole float kept"); break; }
+            if (save[k]) { if (ldq) { if (emit) forget(i.d); } else if (emit) putback(i.d); E(ldq ? Df(58, 2, 1, d) : ld(2, ctx::PS1 + 8 * i.d)); E(ldq ? st(2, ctx::PS1 + 8 * i.d) : Df(62, 2, 1, d)); note("whole float kept"); break; }
+            const int form = packed_form[g];
+            if (g && form >= 0 && !hw(i.a, d) && !fifo(i.a, d) && !(i.a == 2 && d + SDA2_OFF > 32767 - 8) && (!emit || room(4))) {
+                int b = base(i.a, d); const int step = form & 1 ? 2 : 1;
+                if (ldq) {
+                    auto one_of = [&](int n, int to, int slot) { E(Df(form & 1 ? 40 : 34, 2, b, d + n * step)); if (form >= 6) E(Xf(31, 2, 2, 0, form == 6 ? 954 : 922)); E(st(2, slot)); (void)to; };
+                    if (emit) {
+                        int t = -1; if (wants) t = take();
+                        one_of(0, i.d, ctx::SPILL); if (wants && !one) one_of(1, t, ctx::SPILL + 8);
+                        E(lfd(i.d, ctx::SPILL)); if (wants) E(one ? Df(48, t, 13, ctx::ONE) : lfd(t, ctx::SPILL + 8));
+                        E(Xf(63, i.d, 0, i.d, 846)); if (wants) { if (!one) E(Xf(63, t, 0, t, 846)); becomes(i.d, t); }
+                    }
+                } else if (emit) {
+                    const int L = ctx::LIMIT + 8 * (form - 4), a = take(), z = take();
+                    for (int n = 0; n < (one ? 1 : 2); n++) {
+                        const int from = n ? H(i.d) : int(i.d);
+                        E(Df(48, z, 13, L)); E(Af(63, a, z, from, 0, 20)); E(Af(63, a, a, z, from, 23));           // the smaller (what is no number: the limit)
+                        E(Df(48, z, 13, L + 4)); { int q = take(); E(Af(63, q, a, z, 0, 20)); E(Af(63, a, q, z, a, 23)); busy &= ~(1u << q); }
+                        E(Xf(63, a, 0, a, 15)); E(stfd(a, ctx::SPILL + 8 * n));
+                    }
+                    for (int n = 0; n < (one ? 1 : 2); n++) { E(Df(32, 2, 13, ctx::SPILL + 8 * n + 4)); E(Df(form & 1 ? 44 : 38, 2, b, d + n * step)); }
+                }
+                if (up) { E(Df(14, i.a, i.a, d)); s.known &= ~(1u << i.a); }
+                note(ldq ? "packed load made" : "packed store made"); break;
+            }
             if (g) { if (!ldq && fifo(i.a, d)) bad("packed store to the fifo"); if (hw(i.a, d)) bad("pair to the hardware"); if (i.a != 1 && i.a != 2 && i.a != 13) need(i.a); trap(ldq ? "packed load" : "packed store"); if (up) set(i.a, true); break; }
             if (!ldq && fifo(i.a, d)) {
-                E(Df(52, i.d, 13, ctx::SPILL)); if (!one) { E(stfd(i.d, ctx::SPILL + 16)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, 13, ctx::SPILL + 4)); E(lfd(i.d, ctx::SPILL + 16)); }
+                E(Df(52, i.d, 13, ctx::SPILL)); if (!one) { if (room(2)) E(Df(52, H(i.d), 13, ctx::SPILL + 4)); else { if (emit) { putback(i.d); half[i.d] = -1; } E(stfd(i.d, ctx::SPILL + 16)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, 13, ctx::SPILL + 4)); E(lfd(i.d, ctx::SPILL + 16)); } }
                 floats(one ? 1 : 2); break; }
             if (hw(i.a, d)) bad("pair to the hardware"); int b = base(i.a, d);
-            if (ldq) { if (one) { E(Df(48, i.d, 13, ctx::ONE)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } else { E(Df(48, i.d, b, d + 4)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } E(Df(48, i.d, b, d)); }
-            else { E(Df(52, i.d, b, d)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, b, d + 4)); E(lfd(i.d, ctx::SPILL)); } }
+            if (emit && ldq && !wants) E(Df(48, i.d, b, d));
+            else if (ldq && room(2)) { int t = take(); E(one ? Df(48, t, 13, ctx::ONE) : Df(48, t, b, d + 4)); E(Df(48, i.d, b, d)); becomes(i.d, t); }
+            else if (!ldq && (one || room(2))) { E(Df(52, i.d, b, d)); if (!one) E(Df(52, H(i.d), b, d + 4)); }
+            else if (ldq) { if (one) { E(Df(48, i.d, 13, ctx::ONE)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } else { E(Df(48, i.d, b, d + 4)); E(stfd(i.d, ctx::PS1 + 8 * i.d)); } E(Df(48, i.d, b, d)); }
+            else { if (emit) { putback(i.d); half[i.d] = -1; } E(Df(52, i.d, b, d)); if (!one) { E(stfd(i.d, ctx::SPILL)); E(lfd(i.d, ctx::PS1 + 8 * i.d)); E(Df(52, i.d, b, d + 4)); E(lfd(i.d, ctx::SPILL)); } }
             if (up) { E(Df(14, i.a, i.a, d)); s.known &= ~(1u << i.a); }
             note("pair loaded or stored"); break; }
         case 59:
@@ -286,6 +427,36 @@ void Lift::run() {
             if (i.x == 1014) { trap("dcbz_l"); break; }
             unsigned x6 = i.x & 63; if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) { trap("packed load or store, indexed"); break; }
             note("pair calculated"); if (i.rc) bad("float compare bits");
+            if (room(5) && (fw || i.x == 64 || i.x == 96 || i.x == 0 || i.x == 32)) {
+                const int A = i.a, B = i.b, C = i.c, X = i.d, x5 = i.x & 31; int p = -1; const bool two = wants; if (two) note("pair in floats");
+                // the second half first, then the first one, which may write over what the second needs
+                auto done = [&](u32 first, bool copy = false) {
+                    if (two && p == X) { p = take(); E(fmr(p, X)); }
+                    leave(X, X); if (!(copy && (first >> 11 & 31) == u32(X))) E(first); if (two) becomes(X, p); else forget(X);
+                };
+                auto ar = [&](int op, int a, int b, int c, int x) { p = take(); E(Af(op, p, a, b, c, x)); };
+                bool did = true;
+                if (x5 == 18 || x5 == 20 || x5 == 21) { if (two) { int a = H(A), b = H(B); ar(59, a, b, 0, x5); } done(Af(59, X, A, B, 0, x5)); }
+                else if (x5 == 25) { if (two) { int a = H(A), c = H(C); ar(59, a, 0, c, 25); } done(Af(59, X, A, 0, C, 25)); }
+                else if (x5 >= 28 || x5 == 23) { int o = x5 == 23 ? 63 : 59; if (two) { int a = H(A), b = H(B), c = H(C); ar(o, a, b, c, x5); } done(Af(o, X, A, B, C, x5)); }
+                else if (x5 == 24) { int e = take(); E(Df(48, e, 13, ctx::ONE)); if (two) { int b = H(B); ar(59, e, b, 0, 18); } done(Af(59, X, e, B, 0, 18)); }
+                else if (x5 == 26) { int e = take(); E(Df(48, e, 13, ctx::ONE)); if (two) { int b = H(B); p = take(); E(Af(63, p, 0, b, 0, 22)); E(Af(59, p, e, p, 0, 18)); } done(Af(63, X, 0, B, 0, 22)); E(Af(59, X, e, X, 0, 18)); }
+                else if (x5 == 10) { int b = H(B); if (two) p = H(C); if (two && p == X && b == X) { p = take(); E(fmr(p, X)); } done(Af(59, X, A, b, 0, 21)); }
+                else if (x5 == 11) { if (two) { int b = H(B); ar(59, A, b, 0, 21); } done(fmr(X, C), true); }
+                else if (x5 == 12 || x5 == 13) { int c = x5 == 13 ? H(C) : C; if (two) { int a = H(A); ar(59, a, 0, c, 25); } done(Af(59, X, A, 0, c, 25)); }
+                else if (x5 == 14 || x5 == 15) { int c = x5 == 15 ? H(C) : C; if (two) { int a = H(A), b = H(B); ar(59, a, b, c, 29); } done(Af(59, X, A, B, c, 29)); }
+                else if (i.x == 0 || i.x == 32) E(Xf(63, X & 28, A, B, i.x));
+                else if (i.x == 64 || i.x == 96) { int a = H(A), b = H(B); E(Xf(63, X & 28, a, b, i.x == 96 ? 32 : 0)); }
+                else if (i.x == 40 || i.x == 136 || i.x == 264) { if (two) { int b = H(B); p = take(); E(Xf(63, p, 0, b, i.x)); } done(Xf(63, X, 0, B, i.x)); }
+                else if (i.x == 72) { if (two) p = H(B); done(fmr(X, B), true); }
+                else if (i.x == 528) { p = B; done(fmr(X, A), true); }
+                else if (i.x == 560) { if (two) p = H(B); done(fmr(X, A), true); }
+                else if (i.x == 592) { int a = H(A); p = B; done(fmr(X, a), true); }
+                else if (i.x == 624) { int a = H(A); if (two) p = H(B); done(fmr(X, a), true); }
+                else did = false;
+                if (did) break;
+            }
+            if (emit) { for (int r : {int(i.a), int(i.b), int(i.c), int(i.d)}) { putback(r); half[r] = -1; } if (fw) leave(i.d); }
             // temporaries that the instruction does not use
             int t[3], n = 0; for (int r = 0; n < 3; r++) if (r != int(i.a) && r != int(i.b) && r != int(i.c) && r != int(i.d)) t[n++] = r;
             const int A = i.a, B = i.b, C = i.c, X = i.d, P = ctx::PS1;
@@ -321,7 +492,7 @@ void Lift::run() {
                 case 663: plain = 52; break; case 695: plain = 52; up = true; break; case 727: plain = 54; break; case 759: plain = 54; up = true; break; }
             auto sum = [&] { if (i.a == 2 || i.b == 2) { uses2(2); if (i.a == i.b) bad("r2 twice"); } if (!i.a) E(clr(2, i.b)); else { E(Xf(31, 2, i.a, i.b, 266)); E(clr(2, 2)); } note("address of two registers"); };
             if (plain >= 0 && ((i.a && close(i.a)) || close(i.b))) { if (emit) hardware.insert(pc); trap("hardware register"); if (up) set(i.a, true, true); if (ldx && plain < 48) set(i.d, true, true); break; }
-            if (plain >= 0) { sum(); if (plain < 48 && i.d == 2) bad("r2 stored"); E(Df(plain, i.d, 2, 0)); if (up) { E(mr(i.a, 2)); set(i.a, true, true); } if (ldx && plain < 48) set(i.d, true, plain < 42); if (ldx && plain == 48) single(i.d); break; }
+            if (plain >= 0) { sum(); if (plain < 48 && i.d == 2) bad("r2 stored"); E(Df(plain == 42 ? 40 : plain, i.d, 2, 0)); if (plain == 42) E(Xf(31, i.d, i.d, 0, 922)); if (up) { E(mr(i.a, 2)); set(i.a, true, true); } if (ldx && plain < 48) set(i.d, true, plain < 42); if (ldx && plain == 48) single(i.d); break; }
             switch (i.x) {
             case 534: case 790: sum(); E(Xf(31, i.d, 0, 2, i.x)); set(i.d, true); break;
             case 662: case 918: case 983: sum(); E(Xf(31, i.d, 0, 2, i.x)); break;
@@ -402,14 +573,22 @@ void Lift::run() {
     // ---- the code
     // LIFT_COUNT=1: the code counts how often it does what a PS3 is slow at (ps3/src/gx_front.cpp puts it in the log)
     static const char* const kinds[] = {"", "graphics fifo", "graphics fifo floats", "pair calculated", "pair loaded or stored", "second half filled", "jump looked up", "whole float kept", "our function", "address cleared", "address of two registers", "carry", "estimate"};
-    const bool counting = getenv("LIFT_COUNT") != nullptr;
     auto add = [&](int slot, int n) { const int o = ctx::BASE + 0x600 + 4 * slot; buf.push_back({Df(32, 2, 13, o), 0, 0}); buf.push_back({Df(14, 2, 2, n), 0, 0}); buf.push_back({Df(36, 2, 13, o), 0, 0}); };
     emit = true; State s = none;
     for (int k = 0; k < N; k++) {
         if (ins[k].leader) s = seen[k] ? st0[k] : none;
         buf.clear(); const auto before = counting ? count : std::map<std::string, int>(); step(s, k); D i(ins[k].w);
+        // the place in the graphics fifo goes back to memory before r2 is needed for something else, and before any jump
+        auto uses_r2 = [](u32 x) { D q(x); if (q.op == 59 || q.op == 63 || q.op == 4) return false; if (q.op >= 48 && q.op < 56) return q.a == 2; return q.d == 2 || q.a == 2 || q.b == 2 || q.op == 46 || q.op == 47; };
+        const bool ends = k + 1 >= N || ins[k + 1].leader || ins[k + 1].at != ins[k].at + 4;
+        auto commit = [&](bool front) { vector<Op> c; if (fifo_at) c.push_back({Df(14, 2, 2, fifo_at), 0, 0}); c.push_back({Df(36, 2, 13, ctx::FIFO), 0, 0}); buf.insert(front ? buf.begin() : buf.end(), c.begin(), c.end()); r2fifo = false; };
+        if (r2fifo && !fifo_now) { bool must = false; for (auto& o : buf) must |= o.kind || (o.w >> 26) == 19 || uses_r2(o.w); if (must) commit(true); }
+        if (r2fifo && (ends || counting || fifo_at > 30000)) commit(false);
+        fifo_now = false;
+        // second halves: those nobody needs any more are forgotten; before a jump's target the others go to memory
+        { const u32 h = u32(fout[k] >> 32); for (int r = 0; r < 32; r++) if (half[r] >= 0) { if (!(h >> r & 1)) { half[r] = -1; dirty &= ~(1u << r); } else if (ends) { if (dirty >> r & 1) { buf.push_back({stfd(half[r], ctx::PS1 + 8 * r), 0, 0}); count["second half to memory"]++; } half[r] = -1; dirty &= ~(1u << r); } } }
         if (counting) {
-            auto made = move(buf); buf.clear();
+            auto made = std::move(buf); buf.clear();
             if (ins[k].leader) { int n = 1; while (k + n < N && !ins[k + n].leader && n < 4000) n++; add(0, n); }
             for (int q = 1; q < int(sizeof kinds / sizeof *kinds); q++) { auto a = count.find(kinds[q]); auto b = before.find(kinds[q]); int n = (a == count.end() ? 0 : a->second) - (b == before.end() ? 0 : b->second); if (n > 0) add(q, n); }
             buf.insert(buf.end(), made.begin(), made.end());

@@ -7,11 +7,15 @@
 #include <string>
 #include <vector>
 
+// The forms of packed numbers (GQR 0 to 7): the game sets each once and never changes it. ps3/src/runtime.cpp says so if it does.
+// 0: floats, 4: 8 bits, 5: 16 bits, 6 and 7: with a sign; -1: left to ps3/src/runtime.cpp
+constexpr int packed_form[8] = {0, -1, 4, 5, 6, 7, -1, -1};
+
 // The block the game's code and ours share. It lies at the far end of the main thread's stack, in reach of r13.
 namespace ctx {
 constexpr uint32_t AT = 0x8042FD00u, SIZE = 0xD00;
 constexpr int BASE = int(AT - game::SDA);
-constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, HOST_SP = BASE + 0x13C, HOST_TOC = BASE + 0x140, HOST_TLS = BASE + 0x144, T0 = BASE + 0x148, T1 = BASE + 0x150, SPR = BASE + 0x200;
+constexpr int PS1 = BASE, SPILL = BASE + 0x100, LR = BASE + 0x120, HLE = BASE + 0x128, TRAP = BASE + 0x12C, FIFO = BASE + 0x130, MSR = BASE + 0x134, ONE = BASE + 0x138, HOST_SP = BASE + 0x13C, HOST_TOC = BASE + 0x140, HOST_TLS = BASE + 0x144, T0 = BASE + 0x148, T1 = BASE + 0x150, LIMIT = BASE + 0x160, SPR = BASE + 0x200;
 }
 constexpr int SDA2_OFF = int(game::SDA2 - game::SDA);
 
@@ -29,9 +33,12 @@ struct Lift {
     std::map<std::string, int> count; std::map<std::string, std::vector<uint32_t>> odd;
     std::set<uint32_t> hardware;              // instructions that touch the Wii's hardware or its uncached view of memory, which we stand in for
     std::set<uint32_t> keeps;                 // the game's variables that hold the address of a hardware register
+    std::vector<uint32_t> flive;               // per instruction: the floats still needed after it; others may hold something of ours
+    uint32_t after_call = 0, after_call2 = 0;  // floats (and second halves) that some code reads after a call, besides those a function has to keep
     std::vector<uint8_t> save;                // per instruction: part of saving or restoring a whole float register
     bool load(const std::string& disc);
     void run();
     int at(uint32_t a) const { return a < game::MEM1 || a >= game::IMAGE_END ? -1 : index[(a - game::MEM1) >> 2]; }
 };
+uint32_t f_writes(uint32_t w);  // which floats an instruction of the game sets
 struct D { unsigned op, d, a, b, c, x, rc; int imm; D(uint32_t w) : op(w >> 26), d(w >> 21 & 31), a(w >> 16 & 31), b(w >> 11 & 31), c(w >> 6 & 31), x(w >> 1 & 0x3FF), rc(w & 1), imm(int16_t(w)) {} };

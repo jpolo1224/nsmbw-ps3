@@ -131,12 +131,23 @@ void ps3_report_costs(double pictures) {
         std::memset(c, 0, sizeof s_ours);
     }
 }
+// The forms of packed numbers (GQR 2 to 5): tools/lift/lift.cpp counts on each having one value from when it is first set
+static void packedForms(uint32_t where) {
+    static const uint32_t usual[4] = {0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u}; static uint32_t set, told;
+    for (int g = 0; g < 4; g++) if (s_gqr[g + 2]) {
+        const uint32_t q = at<uint32_t>(s_gqr[g + 2]);
+        if (q == usual[g]) { if (!(set >> g & 1)) { set |= 1u << g; ps3_log("[ps3] packed numbers of form %d are set\n", g + 2); } }
+        else if ((set >> g & 1 || q) && told++ < 20) ps3_log("[ps3] packed numbers of form %d are %08x (at %08x)\n", g + 2, q, where);
+    }
+}
+
 extern "C" void ps3_hle_dispatch(uint32_t i, CpuContext* ctx) {
     ps3_drain_fifo();
     if (i >= T.hles || !s_hle[i]) ps3_fatal("the game called %08x, which has no function here", i < T.hles ? T.hle[i] : i);
     if (i < 4096 && !(s_seen[i / 32] >> (i % 32) & 1)) { s_seen[i / 32] |= 1u << (i % 32); ps3_log("[call] %08x %s (from %08x)\n", T.hle[i], s_hleName[i], ctx->lr); }
     CpuContextScope scope(ctx);
     if (!counting()) { s_hle[i](ctx); return; }
+    packedForms(T.hle[i]);
     const uint64_t t = clockNow(); s_hle[i](ctx); s_ours[i % 4096].ticks += clockNow() - t; s_ours[i % 4096].n++;
 }
 
@@ -161,10 +172,6 @@ static void pack(uint32_t a, double v, unsigned type, int scale) {
 }
 static void paired(CpuContext* c, uint32_t a, unsigned reg, unsigned g, bool one, bool load) {
     const uint32_t q = s_gqr[g] ? at<uint32_t>(s_gqr[g]) : 0;
-    {   // tools/lift/lift.cpp counts on these never changing
-        static const uint32_t usual[8] = {0, 0, 0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u, 0, 0}; static uint32_t told;
-        if (g >= 2 && g <= 5 && q != usual[g] && told++ < 20) ps3_log("[ps3] packed numbers of form %u are %08x\n", g, q);
-    }
     const unsigned type = load ? q >> 16 & 7 : q & 7, step = type < 4 ? 4 : type & 1 ? 2 : 1;
     const int scale = int32_t((load ? q >> 24 : q >> 8) << 26) >> 26;
     double& second = at<double>(PS1 + 8 * reg);
