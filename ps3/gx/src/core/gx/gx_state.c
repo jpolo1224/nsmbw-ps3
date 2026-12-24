@@ -343,14 +343,14 @@ static u16 gx_guest_read16(u32 addr) { return mem_read16(addr); }
 void gx_state_init(GXState *g, const GXBackend *backend)
 {
     memset(g, 0, sizeof *g);
-    /* After the wipe, or it would be cleared: the palette loader needs a way
-     * to read guest memory and gx_state is the layer that legitimately has
-     * one. */
-    g->bp.read16 = gx_guest_read16;
     if (backend)
         g->backend = *backend;
 
     bp_reset(&g->bp);
+    /* After both wipes, or it would be cleared (bp_reset's is the second): the palette loader needs a way
+     * to read guest memory and gx_state is the layer that legitimately has
+     * one. */
+    g->bp.read16 = gx_guest_read16;
     /* Everything is unmirrored at the start: the first draw uploads it all. */
     g->xf.mirror_dirty_pos  = ~0ull;
     g->xf.mirror_dirty_post = ~0ull;
