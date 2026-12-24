@@ -798,7 +798,7 @@ volatile u32 g_rsx_last_behind;     /* ticks from a picture's last command to it
 u32 g_narrow_pictures, g_narrow_changes;
 static void fit_width(void)
 {
-    static u32 eighths = 8, late, early, seen;
+    static u32 eighths = 8, late, early, seen, since, hold = 300;
     static int test = -1;
     extern u32 g_rsx_behind_count;
     const u32 full = g_rsx.efb_width, took = g_rsx_last_behind, least = g_rsx.height >= 1080u ? 5u : 6u;
@@ -815,8 +815,15 @@ static void fit_width(void)
         /* A few late pictures are no trouble; it is when most of them are, for a while */
         late  = took > 79800u * 31u / 2u ? late + 1u : late ? late - 1u : 0u;
         early = eighths == 8u ? 0u : took * (eighths + 1u) / eighths < 79800u * 13u ? early + 1u : early ? early - 1u : 0u;
-        if (late >= 12u) { late = 0; early = 0; if (eighths > least) { eighths--; g_narrow_changes++; } }
-        else if (early >= 90u) { eighths++; early = 0; late = 0; g_narrow_changes++; }
+        since++;
+        if (late >= 12u) {
+            late = early = 0;
+            if (eighths > least) {
+                /* Wider was too much again right away: stay at this one for longer each time */
+                hold = since > 900u ? 300u : hold < 2400u ? hold * 2u : hold;
+                eighths--; since = 0; g_narrow_changes++;
+            }
+        } else if (early >= 90u && since >= hold) { eighths++; early = late = since = 0; g_narrow_changes++; }
     }
     g_rsx.width = (full * eighths / 8u) & ~7u;
     if (eighths < 8u) g_narrow_pictures++;
