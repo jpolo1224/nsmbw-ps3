@@ -630,3 +630,9 @@ void spu_vtx_shutdown(void)
     spu_wake();
     s_on = 0;
 }
+
+/* The program is about to end. (NSMBW port.) */
+void spu_vtx_quiet(void)
+{
+    if (s_grp) sysSpuThreadGroupTerminate(s_grp, 0);
+}

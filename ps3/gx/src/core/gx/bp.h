@@ -290,9 +290,11 @@ typedef struct {
      * this area; a paletted texture then indexes it. Without it the C4/C8/
      * C14X2 formats cannot be decoded at all -- they were previously refused,
      * which is why palette-using content (the attract movie among it) drew as
-     * a flat error colour. 0x2000 16-bit entries covers the hardware's TLUT
-     * region. */
-    u16 tlut_mem[0x2000];
+     * a flat error colour. The SDK puts its sixteen palettes of 256 at 0x200 and up
+     * and four larger ones at 0x300, in the units of the load's destination, so
+     * all 0x400 of those have room. (NSMBW port: with half of them, the sand of
+     * World 2's map was black.) */
+    u16 tlut_mem[0x4000];
     u32 tlut_src;               /* latched by BP 0x64, consumed by 0x65    */
     int tlut_loaded;            /* a palette has been copied in            */
     u16 (*read16)(u32 addr);    /* supplied by the embedder; may be NULL   */

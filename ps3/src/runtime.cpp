@@ -340,3 +340,12 @@ uint32_t PPC_Mftbu() { return uint32_t(wiiTicks() >> 32); }
 uint32_t PPC_Cntlzw(uint32_t v) { return v ? uint32_t(__builtin_clz(v)) : 32; }
 }
 void SystemBridge::DumpCpuState(const CpuContext* c) { if (c) for (int i = 0; i < 32; i += 4) ps3_log("r%-2d %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1], c->gpr[i + 2], c->gpr[i + 3]); }
+
+// The console's own menu takes over the screen, the sound and the SPUs. So they are at rest before the program ends, instead
+// of being cut off in the middle of a picture.
+extern "C" void rsx_quiet(void); extern "C" void spu_vtx_quiet(void); void ps3_sound_quiet();
+[[noreturn]] void ps3_quit(const char* why) {
+    ps3_log("[ps3] closed %s\n", why);
+    ps3_sound_quiet(); rsx_quiet(); usleep(60000);      // what the RSX still has to draw is done by then
+    spu_vtx_quiet(); _exit(0);
+}

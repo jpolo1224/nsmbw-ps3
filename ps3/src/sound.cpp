@@ -52,6 +52,8 @@ template <class F> bool push(size_t frames, F frame) {
 }
 }
 
+static uint32_t s_portId;
+void ps3_sound_quiet() { if (s_up) audioPortStop(s_portId); }
 AudioBackend& AudioBackend::Instance() { static AudioBackend one; return one; }
 bool AudioBackend::Init(uint32_t rate, uint32_t) {
     static bool tried = false;
@@ -60,7 +62,7 @@ bool AudioBackend::Init(uint32_t rate, uint32_t) {
     tried = true;
     audioPortParam p; std::memset(&p, 0, sizeof p);
     p.numChannels = AUDIO_PORT_2CH; p.numBlocks = AUDIO_BLOCK_8; p.level = 1.0f;
-    uint32_t port = 0; int step = 0, r = audioInit();
+    uint32_t& port = s_portId; int step = 0, r = audioInit();
     if (!r) { step++; r = audioPortOpen(&p, &port); }
     if (!r) { step++; r = audioGetPortConfig(port, &s_port); }
     if (!r) { step++; r = audioPortStart(port); }

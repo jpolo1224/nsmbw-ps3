@@ -328,7 +328,7 @@ out:
 
 volatile bool s_menu = false; uint32_t s_menuFlips; extern "C" uint32_t rsx_flips_shown(void);
 void systemEvent(u64 status, u64, void*) {
-    if (status == SYSUTIL_EXIT_GAME) { ps3_log("[ps3] closed by the player\n"); _exit(0); }
+    if (status == SYSUTIL_EXIT_GAME) ps3_quit("by the player");
     if (status == SYSUTIL_MENU_OPEN) { s_menu = true; s_menuFlips = rsx_flips_shown(); ps3_log("[ps3] the PS button's menu opens\n"); }
     if (status == SYSUTIL_MENU_CLOSE) { s_menu = false; ps3_log("[ps3] the PS button's menu closes, %u pictures shown under it, %u flips were never told of\n", unsigned(rsx_flips_shown() - s_menuFlips), unsigned(g_flips_lost)); }
 }

@@ -2333,6 +2333,15 @@ int rsx_video_screenshot(const char *path, unsigned step, unsigned which)
     return 0;
 }
 
+/* No more flips and no more calls from the screen's interrupts; the program is
+ * about to end. (NSMBW port.) */
+void rsx_quiet(void)
+{
+    if (!g_rsx.inited) return;
+    gcmSetVBlankHandler(NULL);
+    gcmSetFlipHandler(NULL);
+}
+
 void rsx_video_shutdown(void)
 {
     /* Deliberately does NOT tear the RSX context down. It cannot be brought

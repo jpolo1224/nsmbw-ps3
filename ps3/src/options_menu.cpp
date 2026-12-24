@@ -122,7 +122,7 @@ std::vector<Row> BuildRows(int tab) {
         toggle("Show FPS", settings::ShowFps(), settings::SetShowFps);
         rows.push_back({T("Quit game"), Kind::Action, {g.quitArmed ? T("Confirm") : T("Quit")}, 0, [](int) {
             if (!g.quitArmed) { g.quitArmed = true; return; }
-            controls::save(); ps3_log("[ps3] closed from the menu\n"); _exit(0);
+            controls::save(); ps3_quit("from the menu");
         }, g.quitArmed ? T("Select again to quit") : T("Progress since your last save is lost")});
         break;
     }
