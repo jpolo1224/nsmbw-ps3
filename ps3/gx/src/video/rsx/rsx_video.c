@@ -128,32 +128,23 @@ static u64 s_present_waits;                        /* frames that had to wait  *
 static u64 s_present_drops;                        /* flip queue full / no buf */
 static int s_handlers_up;
 
-static void rsx_flip_handler(const u32 head)
-{
-    u32 v = s_buf_flipped, i;
-    (void)head;
-    /* Retire the buffer that was on screen and any the display skipped over.
-     * flip_immediate/main.cpp:159-166 does exactly this walk, and it is what
-     * lets a run-ahead frame be dropped cleanly instead of stalling. */
-    for (i = s_buf_on_display; i != v; i = (i + 1u) % RSX_BUFFERS)
-        s_buf_busy[i] = 0u;
-    s_buf_on_display = v;
-    s_buf_busy[v]    = 1u;          /* the new one is now being scanned out */
-    s_flip_in_flight = 0u;
-    s_flip_irqs++;
-}
+/* A console tells of a refresh BEFORE it tells that the flip which took effect at
+ * that refresh is done. So at the refresh the last flip still looks as if it were
+ * under way, and issuing the next one only there showed a picture at every second
+ * refresh, however fast they came (1200 refreshes, 600 flips). So the next one is
+ * issued when the last is done, if its refresh has been told of already; where a
+ * flip is done at once, it waits for the refresh as before. */
+static u64 s_flip_issued_at;                       /* refreshes told of by then */
+/* debug/console_flips.txt: a flip is told of only after the next refresh, as on a
+ * console; with 1 in it the next one is still only issued at a refresh. */
+static int s_late_flips, s_late_old;
+static volatile u32 s_late_done;
 
 static void lag_observe(void);
 
-static void rsx_vblank_handler(const u32 head)
+static void flip_next(void)
 {
     u32 data, buf, qid, done, ahead, next;
-    (void)head;
-    s_vblank_last = ring_clock();
-    s_vblank_irqs++;
-    if (!s_vblank_first) { s_vblank_first = s_vblank_last; s_vblank_from = s_vblank_irqs; }
-    lag_observe();
-
     if (!s_label_prepared)   return;
     if (s_flip_in_flight)    return;    /* "when this function is called twice
                                          * successively, the second call may be
@@ -179,6 +170,40 @@ static void rsx_vblank_handler(const u32 head)
     s_shown = next;
     s_buf_flipped    = buf;
     s_flip_in_flight = 1u;
+    s_flip_issued_at = s_vblank_irqs;
+}
+
+static void flip_done(void)
+{
+    u32 v = s_buf_flipped, i;
+    /* Retire the buffer that was on screen and any the display skipped over.
+     * flip_immediate/main.cpp:159-166 does exactly this walk, and it is what
+     * lets a run-ahead frame be dropped cleanly instead of stalling. */
+    for (i = s_buf_on_display; i != v; i = (i + 1u) % RSX_BUFFERS)
+        s_buf_busy[i] = 0u;
+    s_buf_on_display = v;
+    s_buf_busy[v]    = 1u;          /* the new one is now being scanned out */
+    s_flip_in_flight = 0u;
+    s_flip_irqs++;
+    if (s_vblank_irqs != s_flip_issued_at && !s_late_old) flip_next();
+}
+
+static void rsx_flip_handler(const u32 head)
+{
+    (void)head;
+    if (s_late_flips) { s_late_done = 1u; return; }
+    flip_done();
+}
+
+static void rsx_vblank_handler(const u32 head)
+{
+    (void)head;
+    s_vblank_last = ring_clock();
+    s_vblank_irqs++;
+    if (!s_vblank_first) { s_vblank_first = s_vblank_last; s_vblank_from = s_vblank_irqs; }
+    lag_observe();
+    flip_next();
+    if (s_late_done) { s_late_done = 0u; flip_done(); }
 }
 
 /* Give up on the flips that are not coming: release every buffer except the one
@@ -1283,6 +1308,11 @@ ring_hook_done:;
             if (l) *l = s_buf_busy[b];
         }
 
+        {
+            FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/console_flips.txt", "r");
+            if (f) { int old = 0; s_late_flips = 1; if (fscanf(f, "%d", &old) == 1) s_late_old = old == 1; fclose(f);
+                     LOG_INFO(LOG_VIDEO, "rsx: flips are told of late, as asked%s", s_late_old ? " (the old way)" : ""); }
+        }
     g_rsx_init_step = "flip handlers";
         gcmSetFlipHandler(rsx_flip_handler);
         gcmSetVBlankHandler(rsx_vblank_handler);
