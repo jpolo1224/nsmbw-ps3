@@ -16,6 +16,7 @@ static inline vector float vld_u(const u32 *p)
     return vec_perm(vec_ld(0, f), vec_ld(15, f), vec_lvsl(0, f));
 }
 #include "tev_program.h"
+#include "fp_tidy.h"
 #include "xf_program.h"
 #include "vp_emitter.h"
 #include "fp_emitter.h"
@@ -2627,6 +2628,10 @@ static FpEntry *fragment_program_for_state(const GXState *g, u32 clock)
         g_gx_render.programs_failed++;
         LOG_WARN(LOG_VIDEO, "gx_render: fragment program generation failed");
         return NULL;
+    }
+    {   /* Fewer steps and registers for every pixel. */
+        int regs = (int)tinfo.temps_used, left = fp_tidy(fp_code, (int)fe.used, NULL, NULL, 0, &regs);
+        if (left) { fe.used = (u32)left; tinfo.temps_used = (u32)regs; }
     }
     t2 = prof_tb();
     g_sg_ticks[2] += t2 - t1;                /* fragment program */
