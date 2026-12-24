@@ -170,17 +170,17 @@ void loadCp(uint8_t r, uint32_t v) {
 }
 uint64_t ticks() { uint64_t t; do __asm__ volatile("mftb %0" : "=r"(t)); while (!(t & 0xFFFFFFFFu)); return t; }
 // Where the time of the slowest picture since the last line in the log went
-struct Slow { uint32_t whole, idle, spu, build, builds, drawing; } s_slow;
+struct Slow { uint32_t whole, idle, spu, build, builds, drawing, buffer, ring; } s_slow;
 uint64_t s_idle; unsigned s_over20, s_over30;
 void pictureDone() {
-    static uint64_t at, idle, spu, build, builds, drawn;
+    static uint64_t at, idle, spu, build, builds, drawn, buffer, ring;
     const uint64_t t = ticks(), b = g_sg_ticks[0] + g_sg_ticks[1] + g_sg_ticks[2] + g_sg_ticks[3], w = t - at;
     if (at && w < 79800000u * 2ull) {
         if (w > 79800u * 20) s_over20++;
         if (w > 79800u * 30) s_over30++;
-        if (w > s_slow.whole) s_slow = {uint32_t(w), uint32_t(s_idle - idle), uint32_t(g_spu_join_ticks - spu), uint32_t(b - build), uint32_t(g_sg_count - builds), uint32_t(s_draws - drawn)};
+        if (w > s_slow.whole) s_slow = {uint32_t(w), uint32_t(s_idle - idle), uint32_t(g_spu_join_ticks - spu), uint32_t(b - build), uint32_t(g_sg_count - builds), uint32_t(s_draws - drawn), uint32_t(g_flip_wait_ticks - buffer), uint32_t(g_ring_wait_ticks - ring)};
     }
-    at = t; idle = s_idle; spu = g_spu_join_ticks; build = b; builds = g_sg_count; drawn = s_draws;
+    at = t; idle = s_idle; spu = g_spu_join_ticks; build = b; builds = g_sg_count; drawn = s_draws; buffer = g_flip_wait_ticks; ring = g_ring_wait_ticks;
 }
 uint32_t s_skipBp[8] = {};  // the registers from 0x49 on, for a copy
 // A picture that takes longer than its refresh would slow the whole game down. So once the time lost adds up, a picture is
@@ -350,8 +350,8 @@ void housekeeping() {
         uint32_t left = 0, first[4], single = 0, odd = 0; spu_vtx_health(&left, first, &single, &odd);
         ps3_log("[gx] SPUs: %u transfers left out (first: %s %05x and %08x, %u bytes), %u points fetched one by one, %u of them not at a multiple of 16\n", unsigned(left), first[0] ? "from" : "to", unsigned(first[1]), unsigned(first[2]), unsigned(first[3]), unsigned(single), unsigned(odd));
     }
-    ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
-        ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);
+    ps3_log("[gx] slowest picture %.1f ms: %.1f waiting for the game, %.1f for the SPUs, %.1f for a free buffer, %.1f for the RSX to read on, %.1f making %u shaders, %u drawn; %u over 20 ms, %u over 30\n",
+        ms(s_slow.whole), ms(s_slow.idle), ms(s_slow.spu), ms(s_slow.buffer), ms(s_slow.ring), ms(s_slow.build), unsigned(s_slow.builds), unsigned(s_slow.drawing), s_over20, s_over30);
     {   // where an average picture's time goes
         static uint64_t was[7], n0; const uint64_t now[7] = {t, s_idle, g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks, g_ring_wraps, s_gameJoin}, n = frames - n0;
         if (n0 && n) ps3_log("[gx] an average picture: %.1f ms, %.1f waiting for the game, %.1f for the SPUs (%.1f before the game goes on), %.1f for the RSX to read on, %.1f for a free buffer, %.0f runs of commands\n",
