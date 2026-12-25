@@ -2488,10 +2488,21 @@ void gx_render_frame_begin(void)
     tex_quarantine_reap(s_tex_frame, 0);
     if (s_tex_frame % 600u == 0) {      /* for tests: debug/full.txt, the KB of graphics memory to leave */
         FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/full.txt", "r");
-        unsigned leave = 0, took = 0, size;
+        unsigned leave = 0, took = 0, size, old = 0, i;
         if (f) {
-            if (fscanf(f, "%u", &leave) == 1) {
+            if (fscanf(f, "%u %u", &leave, &old) >= 1) {
                 void *kept = rsxMemalign(65536, leave * 1024u);
+                /* with a 1 after it: by textures of a course left long ago, as after an hour of play */
+                for (i = 0; old && kept && i < TEXCACHE_SLOTS; i++) {
+                    TexEntry *e = &s_texcache[i * 5u % TEXCACHE_SLOTS];
+                    void *m;
+                    if (e->valid || e->pixels) continue;
+                    if (!(m = rsxMemalign(128, 87552u + i % 7u * 32768u))) break;
+                    memset(e, 0, sizeof *e);
+                    e->pixels = (u32 *)m; e->valid = 1; e->hash_frame = s_tex_frame - 4000u - i;
+                    took += (87552u + i % 7u * 32768u) >> 10;
+                }
+                if (!old)
                 for (size = 1u << 20; kept && size >= 65536u; size >>= 1)
                     while (rsxMemalign(65536, size)) took += size >> 10;
                 if (kept) rsxFree(kept);
