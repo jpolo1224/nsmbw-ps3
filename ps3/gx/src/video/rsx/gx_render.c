@@ -169,8 +169,8 @@ static void *tex_memalign(u32 align, u32 bytes)
     unsigned a, i, let_go = 0;
     if (m)
         return m;
-    if (refused_at && s_tex_frame - refused_at < 30u)
-        return NULL;                    /* looked just now; each look waits for the RSX */
+    if (refused_at && s_tex_frame - refused_at < 8u)
+        return NULL;                    /* looked just now; what the HD pictures give back takes seven */
     tex_quarantine_reap(s_tex_frame, 1);
     m = rsxMemalign(align, bytes);
     for (a = 0; !m && a < 4; a++) {
