@@ -46,7 +46,15 @@ static bool Ps3ReadExact(const std::filesystem::path& path, uint64_t offset, uin
 }
 }
 #define ReadExact Ps3ReadExact
-"""))
+"""),
+    # The game asks for a place on the disc in steps of four bytes. Read as single bytes first, as the PC port does, that place
+    # can lie inside another file when a disc image was rebuilt and its files begin near the start: the first screen never came
+    ("    const PublishedExtent* extent = FindPublishedExtentForByteOffset(offset);\n    uint64_t effectiveOffset = offset;\n",
+     "    uint64_t effectiveOffset = static_cast<uint64_t>(offset) * 4ull;\n    const PublishedExtent* extent = FindPublishedExtentForByteOffset(effectiveOffset);\n"),
+    ("        // Accept both byte offsets and the FST's four-byte word offsets.\n        const uint64_t scaledOffset = static_cast<uint64_t>(offset) * 4ull;\n        extent = FindPublishedExtentForByteOffset(scaledOffset);\n        if (extent) {\n            effectiveOffset = scaledOffset;\n        }\n",
+     "        extent = FindPublishedExtentForByteOffset(offset);\n        effectiveOffset = offset;\n"),
+    # and an empty file can share its place with the one after it: the one with something in it is meant
+    ("                  return a.startBytes < b.startBytes;\n", "                  return a.startBytes != b.startBytes ? a.startBytes < b.startBytes : a.endBytes < b.endBytes;\n"))
 # A transfer from the serial port clears the buffer it is given: at the game's own address, not at the PC's copy of it
 patch("runtime/src/hle/exi.cpp", os.path.join(port, "runtime/src/hle/exi.cpp"),
     ("std::memset(MKW_FLAT_GUEST_BASE + mar, 0, length);", "if (uint8_t* p = MemoryInline::GetPointerFast(mar | 0x80000000u, length)) std::memset(p, 0, length);"))
