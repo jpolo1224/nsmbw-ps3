@@ -156,6 +156,48 @@ static u32 tex_pitch_for(unsigned width)
 
 static TexEntry s_texcache[TEXCACHE_SLOTS];
 
+/* Graphics memory for a texture or a copy of the screen. When there is none,
+ * the textures of courses left long ago go first: until now one only went when
+ * another needed its place in the table, so after an hour of play every new
+ * copy was refused, picture after picture. (NSMBW port.) */
+static void *tex_memalign(u32 align, u32 bytes)
+{
+    static const u32 k_age[4] = {3600u, 600u, 60u, 4u};
+    static u32 refused_at;
+    static unsigned said;
+    void *m = rsxMemalign(align, bytes);
+    unsigned a, i, let_go = 0;
+    if (m)
+        return m;
+    if (refused_at && s_tex_frame - refused_at < 30u)
+        return NULL;                    /* looked just now; each look waits for the RSX */
+    tex_quarantine_reap(s_tex_frame, 1);
+    m = rsxMemalign(align, bytes);
+    for (a = 0; !m && a < 4; a++) {
+        for (i = 0; i < TEXCACHE_SLOTS; i++) {
+            TexEntry *e = &s_texcache[i];
+            if (!e->valid || !e->pixels || s_tex_frame - e->hash_frame < k_age[a])
+                continue;
+            tex_quarantine_push(e->pixels);
+            e->pixels = NULL;
+            e->valid = 0;
+            g_gx_render.texture_evictions++;
+            let_go++;
+        }
+        tex_quarantine_reap(s_tex_frame, 1);
+        m = rsxMemalign(align, bytes);
+    }
+    if (!m) {
+        hd_drop();                      /* free a few pictures from now */
+        refused_at = s_tex_frame | 1u;
+    }
+    if (said < 40) {
+        said++;
+        LOG_INFO(LOG_CORE, "graphics memory was full: %u textures let go for %u bytes, %s", let_go, bytes, m ? "which there are now" : "still not enough");
+    }
+    return m;
+}
+
 /* Sampled hash of the texture's guest bytes. The cache was keyed by address,
  * format and size alone, so a texture the CPU rewrites in place -- the THP
  * video player uploads new frames to the SAME address every frame -- kept
@@ -373,7 +415,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
     const u32 pal = tex_palette_hash(t, bp);
     u32 h = (t->address >> 5) * 2654435761u ^ (t->format * 97u)
           ^ (t->width * 31u) ^ t->height ^ (t->tlut * 131u) ^ (pal * 2654435761u >> 7);
-    unsigned probe;
+    unsigned probe, hole = 8;
     u32 wh;
 
     if (t->address == 0 || t->width == 0 || t->height == 0)
@@ -440,9 +482,11 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             g_gx_render.texture_evictions++;
             break;
         }
-        if (!e->valid)
-            break;
+        if (!e->valid && hole == 8)
+            hole = probe;               /* what was asked for may lie behind one let go */
     }
+    if (probe == 8 && hole < 8)
+        probe = hole;
 
     if (probe == 8) {
         /* All 8 probe slots are occupied: evict the least-recently-used slot
@@ -474,13 +518,8 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             u32 seq0 = dirty_seq();     /* before the decode reads guest RAM */
             const u64 cost0 = tex_clock();
             u32 pitch = tex_pitch_for(t->width);
-            u32 *pixels = (u32 *)rsxMemalign(128, pitch * t->height);
+            u32 *pixels = (u32 *)tex_memalign(128, pitch * t->height);
             u32 *tight;
-            if (!pixels) {
-                tex_quarantine_reap(s_tex_frame, 1);
-                pixels = (u32 *)rsxMemalign(128, pitch * t->height);
-                if (!pixels) hd_drop();     /* free a few pictures from now */
-            }
             if (!pixels)
                 return NULL;
             /* tex_decode writes a tightly packed image, which is the right
@@ -994,14 +1033,14 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
         /* Grow rather than reallocate per copy: the same slot is written every
          * time the title re-renders that Mii, and an allocator round trip per
          * copy is how the texture cache used to bleed video memory. */
-        void *m = rsxMemalign(65536, want_bytes);
+        void *m = tex_memalign(65536, want_bytes);
         u32 off;
         if (!m) {
-            tex_quarantine_reap(s_tex_frame, 1);
-            m = rsxMemalign(65536, want_bytes);
+            static unsigned refused;
+            if (refused++ < 20) LOG_WARN(LOG_CORE, "efb_copy_resolve: rsxMemalign(%u) failed", want_bytes);
+            e->valid = 0;
+            return;
         }
-        if (!m)
-            { LOG_WARN(LOG_CORE, "efb_copy_resolve: rsxMemalign(%u) failed", want_bytes); e->valid = 0; return; }
         if (rsxAddressToOffset(m, &off) != 0)
             { LOG_WARN(LOG_CORE, "efb_copy_resolve: rsxAddressToOffset failed"); rsxFree(m); e->valid = 0; return; }
         if (sf->mem)
@@ -1622,7 +1661,7 @@ static TileSheet *sheet_for(gcmContextData *c, const TexEntry *e)
         if (!any) return NULL;
         s = &s_sheet[0];
         for (i = 1; i < 4; i++) if (!s_sheet[i].mem || (s->mem && s_sheet[i].used < s->used)) s = &s_sheet[i];
-        m = rsxMemalign(128, (u32)e->width * e->height * 4u);
+        m = tex_memalign(128, (u32)e->width * e->height * 4u);
         if (!m) { s_sheet_full = s_tex_frame | 1u; return NULL; }
         if (s->mem) tex_quarantine_push(s->mem);
         memset(s, 0, sizeof *s);
@@ -2447,6 +2486,20 @@ void gx_render_frame_begin(void)
     rsx_fence_emit(s_tex_frame + 1u);
     s_tex_frame++;
     tex_quarantine_reap(s_tex_frame, 0);
+    if (s_tex_frame % 600u == 0) {      /* for tests: debug/full.txt, the KB of graphics memory to leave */
+        FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/full.txt", "r");
+        unsigned leave = 0, took = 0, size;
+        if (f) {
+            if (fscanf(f, "%u", &leave) == 1) {
+                void *kept = rsxMemalign(65536, leave * 1024u);
+                for (size = 1u << 20; kept && size >= 65536u; size >>= 1)
+                    while (rsxMemalign(65536, size)) took += size >> 10;
+                if (kept) rsxFree(kept);
+                LOG_INFO(LOG_CORE, "for a test: %u KB of graphics memory taken", took);
+            }
+            fclose(f);
+        }
+    }
     if (hd_tick(s_tex_frame))
         rsxInvalidateTextureCache(rsx_context(), GCM_INVALIDATE_TEXTURE);
 #ifdef __PS3__

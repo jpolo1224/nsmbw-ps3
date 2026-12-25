@@ -818,7 +818,8 @@ static void fit_width(void)
         since++;
         if (late >= 12u) {
             late = early = 0;
-            if (eighths > least) {
+            /* One that takes far too long may go down to the Wii's own 640 columns */
+            if (eighths > least || (eighths > 4u && took > 79800u * 20u)) {
                 /* Wider was too much again right away: stay at this one for longer each time */
                 hold = since > 900u ? 300u : hold < 2400u ? hold * 2u : hold;
                 eighths--; since = 0; g_narrow_changes++;
