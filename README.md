@@ -33,7 +33,7 @@ This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC ve
 
 ## HD textures
 
-1. Get a pack made for Dolphin. If it isn't a `.zip`, extract it and pack it again as one.
+1. Get the **DDS** version of a pack made for Dolphin. PNG packs don't work. If it isn't a `.zip`, extract it and pack it again as one.
 2. Put the zip in a folder named `nsmbw` on a USB drive.
 3. Start the game with the drive plugged in and choose **Yes** when it asks.
 
