@@ -9,10 +9,11 @@
 #include "../../common/log.h"
 
 #include <string.h>
+#ifdef __ALTIVEC__
+#include <altivec.h>
+#endif
 
-static GXState s_gx;
-
-GXState *gx_state(void) { return &s_gx; }
+GXState g_gx_state;
 
 /* ------------------------------------------------------------------ */
 /* XF                                                                   */
@@ -80,6 +81,13 @@ u32 g_prog_generation;
  * dearly for -- on every draw. A write anywhere in a range bumps its counter. */
 u32 g_xf_light_generation;   /* lights, channel colours and controls */
 u32 g_xf_post_generation;    /* post-transform matrices and their indices */
+u32 g_xf_rest_generation;    /* everything but the position matrices (0 to 9) and the normal ones:
+                              * small shapes that differ in those alone share a draw (gx_render.c) */
+/* Which address it was, for the log, and whether it holds again what it held when a small draw was begun. */
+u32 g_xf_rest_last;
+u32 g_xf_mat_generation;     /* the first channel's colour alone, which can go along with the corners (g_xf_mat_carry) */
+#define XF_MAT 0x100Cu
+#define XF_ONLY_PLACES(a, n) ((u32)(a) + (n) <= 120u || ((a) >= 0x400u && (u32)(a) + (n) <= 0x460u))
 
 static void xf_note_region(u16 a)
 {
@@ -139,16 +147,98 @@ static int xf_unchanged(const GXState *g, u16 addr, const u32 *values, unsigned 
     return 1;
 }
 
-void gx_state_load_xf(GXState *g, u16 addr, const u32 *values, unsigned count)
+/* Rows of the matrix memories alone, which is most of what is loaded: compared and stored at once, wherever the
+ * values lie. Nothing but the places' own numbers hangs on these (xf_note_region, xf_decode, programs: other addresses). */
+static void xf_places(GXState *g, u32 addr, const u8 *from, unsigned count)
 {
+    u32 *const to = g->xf.mem + addr;
+    unsigned i;
+#ifdef __ALTIVEC__
+    if (!((addr | count) & 3u)) {
+        const vector unsigned char by = vec_lvsl(0, from);
+        vector unsigned int v[4], other = vec_splat_u32(0);
+        const unsigned rows = count >> 2;
+        for (i = 0; i < rows; i++) {
+            /* both ends each time: values that lie on a boundary have nothing of the row before */
+            v[i] = vec_perm(vec_ld(0, (const u32 *)(from + i * 16u)), vec_ld(15, (const u32 *)(from + i * 16u)), by);
+            other = vec_or(other, vec_xor(v[i], vec_ld(0, to + i * 4u)));
+        }
+        if (vec_all_eq(other, vec_splat_u32(0)))
+            return;
+        for (i = 0; i < rows; i++)
+            vec_st(v[i], 0, to + i * 4u);
+    } else
+#endif
+    {
+        u32 other = 0;
+        for (i = 0; i < count; i++)
+            other |= to[i] ^ dol_be32(from + i * 4u);
+        if (!other)
+            return;
+        for (i = 0; i < count; i++)
+            to[i] = dol_be32(from + i * 4u);
+    }
+    g_xf_generation++;
+    if (addr < 0x100u)
+        g->xf.mirror_dirty_pos |= (2ull << ((addr + count - 1u) >> 2)) - (1ull << (addr >> 2));
+    else
+        g->xf.mirror_dirty_nrm |= (u32)((2ull << ((addr + count - 1u - 0x400u) / 3u)) - (1ull << ((addr - 0x400u) / 3u)));
+}
+
+void gx_state_load_xf(GXState *g, u16 addr, const void *from, unsigned count)
+{
+    u32 values[16];
+    if (count - 1u < 16u && XF_ONLY_PLACES(addr, count)) {
+        xf_places(g, addr, (const u8 *)from, count);
+        return;
+    }
+    if (count > 16u)
+        return;                         /* a load has sixteen at most */
+    if ((u32)addr + count <= XF_MEM_SIZE) {     /* the same again? Before anything is copied */
+        const u32 *const have = g->xf.mem + addr;
+        const int post = addr >= XF_POSTMATRIX_BASE && (u32)addr + count <= XF_POSTMATRIX_BASE + XF_POSTMATRIX_SIZE;
+        unsigned k = 0;
+        while (k < count && have[k] == dol_be32((const u8 *)from + k * 4u))
+            k++;
+        if (k == count)
+            return;
+        if (post || (u32)addr + count <= XF_POSMATRIX_SIZE) {
+            /* matrices for textures: only the picture's places hang on them, and each kind has a counter */
+            const u32 at = addr & 0xFFu, rows = (u32)addr + k;
+            const u64 dirty = (2ull << ((at + count - 1u) >> 2)) - (1ull << (at >> 2));
+            u32 *const to = g->xf.mem + addr;
+            g_xf_generation++;
+            if (post || (u32)addr + count > 120u) { g_xf_rest_generation++; g_xf_rest_last = rows; }
+            if (post) { g_xf_post_generation++; g->xf.mirror_dirty_post |= dirty; }
+            else g->xf.mirror_dirty_pos |= dirty;
+            for (; k < count; k++)
+                to[k] = dol_be32((const u8 *)from + k * 4u);
+            return;
+        }
+    }
+    for (unsigned k = 0; k < count; k++)
+        values[k] = dol_be32((const u8 *)from + k * 4u);
     if (xf_unchanged(g, addr, values, count))
         return;
     g_xf_generation++;
+    if (!XF_ONLY_PLACES(addr, count)) {
+        unsigned k;
+        for (k = 0; k < count; k++) {
+            if (addr + k < XF_MEM_SIZE && g->xf.mem[addr + k] == values[k]) continue;
+            if (addr + k == XF_MAT) { g_xf_mat_generation++; continue; }
+            g_xf_rest_generation++; g_xf_rest_last = addr + k;
+            break;
+        }
+        /* what is behind the one that ended the loop */
+        if (k < count && addr + k < XF_MAT && addr + count > XF_MAT) g_xf_mat_generation++;
+    }
     unsigned i;
     int prog = 0;
 
     for (i = 0; i < count; i++) {
         u16 a = (u16)(addr + i);
+        if (a < XF_MEM_SIZE && g->xf.mem[a] == values[i])
+            continue;                   /* nothing hangs on a word that stays */
         if (a >= XF_MEM_SIZE) {
             /* Beyond what we model. Reported once rather than per write,
              * because a title that does this does it every frame. */
@@ -186,8 +276,21 @@ static int bp_write_acts(u8 reg)
            reg == BP_TRIGGER_EFB_COPY || (reg >= 0x64u && reg <= 0x68u) || reg == BP_BP_MASK;
 }
 
+u32 g_bp_rest_generation;       /* the same without colour register c0 (tev_program.h, g_tev_carry) */
+u32 g_bp_by[256];               /* which registers changed, for the log */
+
 void gx_state_load_bp(GXState *g, u8 reg, u32 value)
 {
+    /* The mask alone changes nothing yet; the write after it is judged by what it leaves. */
+    if (reg == BP_BP_MASK) {
+        g->bp.raw[BP_BP_MASK] = value & 0x00FFFFFFu;
+        return;
+    }
+    /* 0xE0..0xE7 are two sets in one, the registers and the constants: what the other one got last says nothing. */
+    if (reg >= 0xE0u && reg <= 0xE7u && g->bp.tev_last[value >> 23 & 1u][reg - 0xE0u] == (value & 0x00FFFFFFu)) {
+        g->bp.raw[BP_BP_MASK] = 0x00FFFFFFu;
+        return;
+    }
     {   /* The value the write would leave, with a pending mask applied as
          * bp_write applies it (not to the TEV colour registers). */
         const u32 mask = g->bp.raw[BP_BP_MASK];
@@ -200,6 +303,8 @@ void gx_state_load_bp(GXState *g, u8 reg, u32 value)
         }
     }
     g_bp_generation++;
+    g_bp_by[reg]++;
+    if ((reg != 0xE2u && reg != 0xE3u) || value >> 23 & 1u) g_bp_rest_generation++;
     {
         u32 masked = value & 0x00FFFFFFu;
         if (g->bp.raw[reg] != masked &&
@@ -271,6 +376,10 @@ void gx_state_load_index(GXState *g, u8 which, u16 index, u16 xf_addr, u8 count)
      * a skinned model loads a 12-word matrix this way per bone per draw. */
     host = (mem_valid_span(src) >= (u32)count * 4u) ? (const u8 *)mem_ptr(src)
                                                     : NULL;
+    if (host && count - 1u < 16u && XF_ONLY_PLACES(xf_addr, count)) {
+        xf_places(g, xf_addr, host, count);
+        return;
+    }
     {
         u32 words[16];
         if (count <= 16u) {
@@ -281,6 +390,7 @@ void gx_state_load_index(GXState *g, u8 which, u16 index, u16 xf_addr, u8 count)
         }
     }
     g_xf_generation++;
+    if (!XF_ONLY_PLACES(xf_addr, count)) { g_xf_rest_generation++; g_xf_mat_generation++; g_xf_rest_last = xf_addr; }
 
     for (i = 0; i < count; i++) {
         u16 a = (u16)(xf_addr + i);
@@ -311,6 +421,22 @@ void gx_state_load_cp(GXState *g, u8 reg, u32 value)
     GXCPRegs *cp = &g->parser.cp;
     unsigned n = reg & 0x0Fu;
 
+    {   /* What is there already changes nothing: small shapes go on sharing a draw */
+        const u32 *was = NULL;
+        switch (reg & 0xF0u) {
+        case CP_REG_MATINDEX_A:  was = &cp->matindex_a; break;
+        case CP_REG_MATINDEX_B:  was = &cp->matindex_b; break;
+        case CP_REG_VCD_LO:      was = &cp->vcd_lo; break;
+        case CP_REG_VCD_HI:      was = &cp->vcd_hi; break;
+        case CP_REG_VAT_A:       if (n < GX_NUM_VAT) was = &cp->vat_a[n]; break;
+        case CP_REG_VAT_B:       if (n < GX_NUM_VAT) was = &cp->vat_b[n]; break;
+        case CP_REG_VAT_C:       if (n < GX_NUM_VAT) was = &cp->vat_c[n]; break;
+        case CP_REG_ARRAY_BASE:  was = &cp->array_base[n]; break;
+        case CP_REG_ARRAY_STRIDE:was = &cp->array_stride[n]; break;
+        default: break;
+        }
+        if (was && *was == value) return;
+    }
     g_cp_generation++;
 
     switch (reg & 0xF0u) {

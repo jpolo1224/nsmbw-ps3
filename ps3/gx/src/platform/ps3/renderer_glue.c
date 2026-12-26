@@ -156,6 +156,20 @@ static void prof_snapshot(void)
     s_prof_window_frames = 0;
 }
 
+/* What each phase took since this was last asked, in ticks: for telling where a
+ * single slow picture went. The counters begin again at every report. */
+unsigned prof_since(u32 *out)
+{
+    static u64 was[PH_COUNT];
+    int i;
+    for (i = 0; i < PH_COUNT; i++) {
+        const u64 now = g_prof.acc[i];
+        out[i] = (u32)(now >= was[i] ? now - was[i] : now);
+        was[i] = now;
+    }
+    return PH_COUNT;
+}
+
 /* The profiler costs two timebase reads per region, ~15,000 regions a race
  * frame: off until the control port's `prof` first asks, then on for good. */
 static volatile int s_prof_wanted;
@@ -569,7 +583,7 @@ static void sink_start(void *ctx)
     printf("[gfx] RSX renderer up: %ux%u\n", (unsigned)g_rsx.width, (unsigned)g_rsx.height);
 }
 
-static void sink_load_cp(void *ctx, uint8_t reg, uint32_t value)
+void mkw_sink_load_cp(void *ctx, uint8_t reg, uint32_t value)
 {
     (void)ctx;
     if (s_ready) {
@@ -579,7 +593,7 @@ static void sink_load_cp(void *ctx, uint8_t reg, uint32_t value)
     }
 }
 
-static void sink_load_xf(void *ctx, uint16_t addr, const uint32_t *values, unsigned count)
+void mkw_sink_load_xf(void *ctx, uint16_t addr, const uint32_t *values, unsigned count)
 {
     (void)ctx;
     if (s_ready) {
@@ -589,7 +603,7 @@ static void sink_load_xf(void *ctx, uint16_t addr, const uint32_t *values, unsig
     }
 }
 
-static void sink_load_bp(void *ctx, uint32_t word)
+void mkw_sink_load_bp(void *ctx, uint32_t word)
 {
     (void)ctx;
     if (s_ready) {
@@ -599,14 +613,14 @@ static void sink_load_bp(void *ctx, uint32_t word)
     }
 }
 
-static void sink_load_index(void *ctx, uint8_t op, uint16_t index, uint16_t xf_addr, uint8_t count)
+void mkw_sink_load_index(void *ctx, uint8_t op, uint16_t index, uint16_t xf_addr, uint8_t count)
 {
     (void)ctx;
     if (s_ready)
         gx_state_load_index(gx_state(), op, index, xf_addr, count);
 }
 
-static void sink_draw(void *ctx, uint8_t primitive, unsigned vat, uint16_t count,
+void mkw_sink_draw(void *ctx, uint8_t primitive, unsigned vat, uint16_t count,
                       const uint8_t *vertices, uint32_t vertex_size)
 {
     (void)ctx;
@@ -623,7 +637,7 @@ static void sink_draw(void *ctx, uint8_t primitive, unsigned vat, uint16_t count
     prof_exit();
 }
 
-static void sink_draw_run(void *ctx, unsigned vat, const uint8_t *commands, uint32_t bytes,
+void mkw_sink_draw_run(void *ctx, unsigned vat, const uint8_t *commands, uint32_t bytes,
                           uint32_t prims, uint32_t vertices, uint32_t indices, uint32_t vertex_size)
 {
     (void)ctx;
@@ -656,17 +670,20 @@ static void sink_ram_written(void *ctx, uint32_t addr, uint32_t size)
 
 static const struct GxSink s_sink = {
     0,
-    sink_load_cp,
-    sink_load_xf,
-    sink_load_bp,
-    sink_load_index,
-    sink_draw,
+    mkw_sink_load_cp,
+    mkw_sink_load_xf,
+    mkw_sink_load_bp,
+    mkw_sink_load_index,
+    mkw_sink_draw,
     sink_present,
     0,
     sink_ram_written,
     sink_start,
-    sink_draw_run,
+    mkw_sink_draw_run,
 };
+
+/* The pixel registers as they are, for the reader of the commands: most writes change nothing. */
+const u32 *mkw_renderer_bp(void) { return gx_state()->bp.raw; }
 
 const struct GxSink *mkw_renderer_sink(void)
 {
@@ -698,6 +715,8 @@ void gx_overlay_end(void)
     g->xf = s_aside.xf;
     g->xf.mirror_dirty_pos = g->xf.mirror_dirty_post = ~0ull;
     g->xf.mirror_dirty_nrm = ~0u;
+    { extern u32 g_bp_rest_generation; g_bp_rest_generation++; }
     g_bp_generation++; g_xf_generation++; g_cp_generation++;
+    { extern u32 g_xf_rest_generation, g_xf_mat_generation; g_xf_rest_generation++; g_xf_mat_generation++; }
     g_prog_generation++; g_xf_light_generation++; g_xf_post_generation++;
 }

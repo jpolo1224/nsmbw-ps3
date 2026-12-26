@@ -12,6 +12,8 @@ struct Module { const char* name; uint32_t base; };
 // US revision 2: where the game's own loader puts them
 constexpr Module modules[4] = {{"d_profileNP", 0x80768500u}, {"d_basesNP", 0x8076D6C0u}, {"d_enemiesNP", 0x809A2CE0u}, {"d_en_bossNP", 0x80B1C960u}};
 constexpr uint32_t ENTRY = 0x80004050u, SDA = 0x8042F680u, SDA2 = 0x80433080u;
+constexpr uint32_t R13 = SDA;                   // what r13 holds on the PS3: the game's own value
+constexpr uint32_t POINTERS_END = 0x80430000u;  // up to here main.dol's data; the modules' addresses are known from their relocations
 // what the start code copies and clears: a table that lies among the code, and has to stay as it is
 constexpr Range START_TABLE = {0x80006618u, 0x800066C0u};
 // The Wii's processor can turn part of its cache into 16 KB of memory at 0xE0000000. On a PS3 that address is taken, so
@@ -24,6 +26,14 @@ constexpr uint32_t STACK_END_AT = 0x801B491Cu, STACK_END = 0x80430A3Cu, WII_STAC
 // Runs a function with the processor's address translation off. The game only does it to set that translation up, which
 // on a PS3 is the console's own business: it returns at once.
 constexpr uint32_t REAL_MODE = 0x801B2BC0u;
+// What the converter can do for a game besides (tools/lift/lift.cpp); 0: nothing of the kind here yet
+constexpr uint32_t SOFT[] = {0}, ROOT = 0, PICTURE_BEGINS = 0;
+// Small functions that ours in fast.cpp stand in for, in their order: a copy, a fill, lines of zeros, and the four that write
+// lines of the cache back; the product of two matrices, the matrix that turns back, a turn as a matrix
+constexpr uint32_t FAST[] = {0x80004364u, 0x80004600u, 0x801AC530u, 0x801AC470u, 0x801AC4A0u, 0x801AC4D0u, 0x801AC500u, 0x801C0540u, 0x801C07A0u, 0x801C0CF0u};
+constexpr uint32_t CACHE[] = {0x801AC440u};  // throws lines of the cache away: the PS3's caches agree with memory by themselves
+struct Ahead { uint32_t at; uint8_t reg, index; int16_t offset; bool follow; int16_t near, far; };
+constexpr Ahead AHEAD[] = {{0, 0, 0, 0, false, 0, 0}};
 
 struct Image {
     uint8_t* mem;          // stands for MEM1

@@ -9,6 +9,7 @@
  * visible when reading the code rather than only when looking at the picture.
  */
 #include "texture_decode.h"
+#include "tex_chain.h"
 #include "../../core/mem/memmap.h"
 #include "../../common/log.h"
 
@@ -431,7 +432,10 @@ int tex_decode(GXTextureFormat fmt, u32 addr, unsigned width, unsigned height,
     case GX_TF_RGB565: decode_16bit(addr, width, height, out, 0);   return 0;
     case GX_TF_RGB5A3: decode_16bit(addr, width, height, out, 1);   return 0;
     case GX_TF_RGBA8:  decode_rgba8(addr, width, height, out);      return 0;
-    case GX_TF_CMPR:   decode_cmpr(addr, width, height, out);       return 0;
+    case GX_TF_CMPR:
+        if (!((width | height) & 7u) && !(addr & 3u) && mem_valid_span(addr) >= width * height / 2u) chain_cmpr((const u8 *)mem_ptr(addr), width, height, out);
+        else decode_cmpr(addr, width, height, out);
+        return 0;
     default:
         /* Palettised formats need the TLUT, which is loaded separately and is
          * not modelled yet. Reported rather than silently producing black, so a

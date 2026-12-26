@@ -221,7 +221,7 @@ typedef struct {
 
 typedef struct {
     /* Complete, always. Decoding is a view onto this, never a replacement. */
-    u32 raw[BP_NUM_REGS];
+    u32 raw[BP_NUM_REGS] __attribute__((aligned(8)));
 
     BPGenMode    genmode;
     BPZMode      zmode;
@@ -299,6 +299,7 @@ typedef struct {
     int tlut_loaded;            /* a palette has been copied in            */
     u16 (*read16)(u32 addr);    /* supplied by the embedder; may be NULL   */
 
+    u32 tev_last[2][8] __attribute__((aligned(8)));         /* what was last written to 0xE0..0xE7: registers, constants */
 } BPState;
 
 /* ------------------------------------------------------------------ */

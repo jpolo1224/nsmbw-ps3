@@ -30,6 +30,7 @@ int main(int c, char** v) {
     };
     std::vector<uint32_t> hle, notours;
     if (c > 3) { FILE* f = fopen(v[3], "rb"); if (!f) return 1; uint8_t b[4]; while (fread(b, 1, 4, f) == 4) { uint32_t a = game::be32(b); if (!a || l.hle.count(a)) continue; if (!whole(a)) { notours.push_back(a); continue; } l.hle[a] = int(hle.size()); hle.push_back(a); } fclose(f); }
+    if (c > 3) { int n = 0; for (uint32_t a : game::FAST) l.fast[a] = n++; }
     printf("%zu places for functions of ours, %zu of another game left out\n", hle.size(), notours.size());
     std::set<uint32_t> ours{game::ENTRY}, inside;
     if (c > 4) { FILE* f = fopen(v[4], "r"); if (!f) return 1; unsigned a; while (fscanf(f, "%x", &a) == 1) if (!(a & 3) && code(a)) { if (begins(a)) { l.entries.insert(a); ours.insert(a); } else inside.insert(a); } fclose(f); }
@@ -51,5 +52,10 @@ int main(int c, char** v) {
     std::vector<uint32_t> slots(l.spr.size()); for (auto& e : l.spr) slots[e.second] = uint32_t(e.first);
     t.push_back(uint32_t(slots.size())); t.insert(t.end(), slots.begin(), slots.end());
     f = fopen((std::string(v[2]) + "/tables.bin").c_str(), "wb"); for (uint32_t w : t) { uint8_t b[4]; game::put32(b, w); fwrite(b, 1, 4, f); } fclose(f);
+    // for tests: where each instruction of the game went
+    f = fopen((std::string(v[2]) + "/map.bin").c_str(), "wb"); for (auto& i : l.ins) { uint8_t b[8]; game::put32(b, i.at); game::put32(b + 4, i.host | uint32_t(i.leader)); /* the last bit: a block begins */ fwrite(b, 1, 8, f); } fclose(f);
+    f = fopen((std::string(v[2]) + "/words.bin").c_str(), "wb"); for (auto& i : l.ins) { uint8_t b[4]; game::put32(b, i.n + (i.wide ? 2 : 0)); fwrite(b, 1, 4, f); } fclose(f);  // how many it has become: pieces need not follow each other
+    // and which one each of ours stands for (tools/pipe.cpp)
+    f = fopen((std::string(v[2]) + "/from.bin").c_str(), "wb"); for (int k : l.from) { uint8_t b[4]; game::put32(b, uint32_t(k)); fwrite(b, 1, 4, f); } fclose(f);
     printf("tables: %zu replaced functions, %u places\n", hle.size(), n);
 }

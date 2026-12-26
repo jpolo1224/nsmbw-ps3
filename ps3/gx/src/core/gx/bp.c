@@ -448,18 +448,22 @@ void bp_write(BPState *bp, u8 reg, u32 value)
         unsigned rn   = (reg - 0xE0u) >> 1;
         int      hi   = reg & 1;
         int      kon  = (value >> 23) & 1;
+        bp->tev_last[kon][reg - 0xE0u] = value;
         float  (*bank)[4] = kon ? bp->tev_konst : bp->tev_reg;
         unsigned a4 = value & 0x7FFu, b4 = (value >> 12) & 0x7FFu;
+        /* Out of a table: on a PS3 a number becomes a float through memory, which it then waits for. */
+        static float of[2][2048];
+        static int made;
         float fa, fb;
-        if (kon) {
-            fa = (a4 > 255 ? 255 : a4) / 255.0f;
-            fb = (b4 > 255 ? 255 : b4) / 255.0f;
-        } else {
-            int sa = (int)(a4 << 21) >> 21;     /* sign-extend 11 -> 32 */
-            int sb = (int)(b4 << 21) >> 21;
-            fa = (float)sa / 255.0f;
-            fb = (float)sb / 255.0f;
+        if (!made) {
+            int k;
+            for (k = 0; k < 2048; k++) {
+                of[1][k] = (k > 255 ? 255 : k) / 255.0f;
+                of[0][k] = (float)(k >= 1024 ? k - 2048 : k) / 255.0f;     /* eleven bits with a sign */
+            }
+            made = 1;
         }
+        fa = of[kon][a4]; fb = of[kon][b4];
         if (hi) { bank[rn][2] = fa; bank[rn][1] = fb; }
         else    { bank[rn][0] = fa; bank[rn][3] = fb; }
     }

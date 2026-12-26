@@ -22,13 +22,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include <rsx/rsx.h>
+#include "vram.h"
 
-extern gcmContextData *rsx_context(void);
 
 /* Program identities. A cache slot is reused for a different program when it
  * is evicted, so the slot's address says nothing about which program is in
  * it; the serial does. */
 static u32 s_program_serial;
+static u32 s_shader_epoch = 1;
 void (*g_rsx_fp_release)(void *ucode);
 
 /* Fragment-program storage.
@@ -125,6 +126,56 @@ void rsx_release_block(void *ptr)
     rsxFree(ptr);
 }
 
+/* Looking after the programs (USRDIR/debug, gx_front.cpp): a copy of each, compared
+ * right after it was written and two of them with every picture. One that is no longer what was
+ * written is said. */
+void (*g_fp_say)(const char *fmt, ...);
+#define FP_WATCH 1024
+static struct { u32 *at, *copy; u32 words, serial, born; } s_fpw[FP_WATCH];
+static u32 s_fpw_n, s_fpw_said;
+
+static u32 fp_watch_check(u32 i, const char *when)
+{
+    volatile u32 *at = s_fpw[i].at;
+    u32 k, bad = 0, first = 0, now = 0;
+    if (!at) return 0;
+    for (k = 0; k < s_fpw[i].words; k++) {
+        const u32 v = at[k];
+        if (v != s_fpw[i].copy[k]) { if (!bad) { first = k; now = v; } bad++; }
+    }
+    if (!bad) return 0;
+    if (g_fp_say && s_fpw_said < 60) {
+        s_fpw_said++;
+        g_fp_say("[fp] program %u of %u words at %08x, made in picture %u: %u words are wrong %s, picture %u, from word %u: %08x for %08x\n",
+                 (unsigned)s_fpw[i].serial, (unsigned)s_fpw[i].words, (unsigned)(size_t)at, (unsigned)s_fpw[i].born, (unsigned)bad, when,
+                 (unsigned)s_shader_epoch, (unsigned)first, (unsigned)now, (unsigned)s_fpw[i].copy[first]);
+    }
+    s_fpw[i].at = NULL;                 /* said once */
+    return bad;
+}
+
+static void fp_watch_add(const RsxFragProgram *fp, const u32 *ucode)
+{
+    u32 i;
+    if (!g_fp_say) return;
+    for (i = 0; i < s_fpw_n; i++) if (!s_fpw[i].at) break;
+    if (i == FP_WATCH) return;
+    s_fpw[i].copy = (u32 *)malloc(fp->words * 4);
+    if (!s_fpw[i].copy) return;
+    memcpy(s_fpw[i].copy, ucode, fp->words * 4);
+    s_fpw[i].at = (u32 *)fp->ucode; s_fpw[i].words = fp->words;
+    s_fpw[i].serial = fp->serial; s_fpw[i].born = s_shader_epoch;
+    if (i == s_fpw_n) s_fpw_n++;
+    __sync_synchronize();
+    fp_watch_check(i, "at once");
+}
+
+static void fp_watch_drop(const void *at)
+{
+    u32 i;
+    for (i = 0; i < s_fpw_n; i++) if (s_fpw[i].at == (u32 *)at) { free(s_fpw[i].copy); s_fpw[i].at = NULL; return; }
+}
+
 int rsx_fp_create(RsxFragProgram *fp, const u32 *ucode, u32 words,
                   u32 num_regs, u32 texcoord_mask)
 {
@@ -167,6 +218,7 @@ placed:
     fp->texcoords = texcoord_mask;
     fp->serial   = ++s_program_serial;
     fp->valid    = 1;
+    fp_watch_add(fp, ucode);
     return 0;
 }
 
@@ -176,6 +228,7 @@ void rsx_fp_destroy(RsxFragProgram *fp)
      * microcode when the GPU reaches them, and an allocation reusing the block
      * would hand them the next program instead. */
     if (fp->ucode) {
+        fp_watch_drop(fp->ucode);
         if (g_rsx_fp_release) g_rsx_fp_release(fp->ucode);
         else rsx_release_block(fp->ucode);
     }
@@ -206,9 +259,15 @@ void rsx_vp_create(RsxVertProgram *vp, const u32 *ucode, u32 words,
  * context, so a binding cannot be assumed to survive into the next frame. It
  * is bumped once per frame by rsx_shader_new_frame(). */
 static u32 s_bound_vp, s_bound_fp;     /* program serials */
-static u32 s_bound_epoch, s_shader_epoch = 1;
+static u32 s_bound_epoch;
 
-void rsx_shader_new_frame(void) { s_shader_epoch++; }
+void rsx_shader_new_frame(void)
+{
+    u32 i;
+    s_shader_epoch++;
+    /* a few a picture: a PS3 reads the graphics chip's memory very slowly */
+    { static u32 at; for (i = 0; i < 2 && s_fpw_n; i++) fp_watch_check(at++ % s_fpw_n, "later"); }
+}
 
 static void load_vertex_program(gcmContextData *ctx, const RsxVertProgram *vp);
 static void load_fragment_program(gcmContextData *ctx, const RsxFragProgram *fp);

@@ -35,6 +35,41 @@
 .\name:
 .endm
 
+// A small function of the game's that we replace (fast.cpp): r2 = eight times which. It takes whole numbers in r3 to r6 and
+// gives one back; what a function may change of the registers is the same in the game's code and in ours.
+#define SMALL 0xA0
+FUNC ps3_fast_entry
+    lwz r12, HOST_SP(r13)
+    mr r11, r1
+    mflr r0
+    addi r1, r12, -SMALL
+    std r11, 0x70(r1)
+    std r0, 0x78(r1)
+    std r11, 0(r1)
+    mr r11, r2
+    lwz r2, HOST_TOC(r13)
+    lwz r13, HOST_TLS(r13)
+    clrldi r3, r3, 32
+    clrldi r4, r4, 32
+    clrldi r5, r5, 32
+    clrldi r6, r6, 32
+    ld r12, .Lfast@toc(r2)
+    ldx r12, r12, r11
+    ld r12, 0(r12)
+    mtctr r12
+    bctrl
+    nop
+    lis r13, 0x8043
+    addi r13, r13, -0x980
+    clrldi r13, r13, 32
+    ld r0, 0x78(r1)
+    ld r1, 0x70(r1)
+    mtlr r0
+    blr
+    .section ".toc","aw"
+.Lfast: .tc ps3_fast[TC],ps3_fast
+    .text
+
 // One of the game's functions that we replace: r2 = which.
 FUNC ps3_hle_entry
     std r0, T0(r13)

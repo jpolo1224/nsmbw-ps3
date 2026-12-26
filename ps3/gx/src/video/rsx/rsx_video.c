@@ -22,6 +22,9 @@
  * and src/common/phase_prof.h. */
 #include "../../common/phase_prof.h"
 #include "../../common/log.h"
+/* Off: with it whole scenes of another port vanished on a real console. */
+#define USE_ZCULL 0
+
 /* GX_STATE_RSX_TILE: whether the surfaces below are laid out in tiled regions
  * with a Zcull region over the depth buffer. */
 #include "gx_features.h"
@@ -31,12 +34,13 @@
 #include <unistd.h>
 
 #include <rsx/rsx.h>
+#include "vram.h"
 #include <ppu-asm.h>
 #include <sysutil/video.h>
 
 RsxVideo g_rsx;
 
-static gcmContextData *s_ctx;
+gcmContextData *g_rsx_ctx;
 /* Provided by the platform (src/platform/ps3/main.c). A weak default here
  * silently WON the link on this toolchain, so the flip wait never learned the
  * XMB menu was up and the console locked when the PS button was pressed. */
@@ -289,7 +293,7 @@ static int rsx_acquire_buffer(void)
 
 /* Other RSX modules submit through the same context; exposing it as a call
  * rather than a global keeps the ownership in one place. */
-gcmContextData *rsx_context(void) { return s_ctx; }
+
 
 /* ============ PER-FRAME RSX CONTEXT RESET (BEGIN) ============
  *
@@ -346,7 +350,7 @@ static void rsx_emit_raw_defaults(void)
 {
     unsigned n, j, words = 0;
 
-    if (!s_ctx)
+    if (!g_rsx_ctx)
         return;
 
     for (n = 0; n < sizeof k_ctx_init / sizeof k_ctx_init[0]; n++)
@@ -360,13 +364,13 @@ static void rsx_emit_raw_defaults(void)
      * outside <rsx/commands.h>.  The previous code simply skipped the block
      * when the ring was short, which at init was harmless and once per frame
      * would not have been. */
-    rsxSetNopCommand(s_ctx, words);
-    s_ctx->current -= words;
+    rsxSetNopCommand(g_rsx_ctx, words);
+    g_rsx_ctx->current -= words;
 
     for (n = 0; n < sizeof k_ctx_init / sizeof k_ctx_init[0]; n++) {
-        *s_ctx->current++ = ((u32)k_ctx_init[n].count << 18) | k_ctx_init[n].method;
+        *g_rsx_ctx->current++ = ((u32)k_ctx_init[n].count << 18) | k_ctx_init[n].method;
         for (j = 0; j < k_ctx_init[n].count; j++)
-            *s_ctx->current++ = k_ctx_init[n].value[j];
+            *g_rsx_ctx->current++ = k_ctx_init[n].value[j];
     }
 }
 /* ============= PER-FRAME RSX CONTEXT RESET (END) ============= */
@@ -535,7 +539,7 @@ static s32 rsx_ring_wrap_fenced(gcmContextData *c, u32 count)
  * themselves (vector stores of constant rows). */
 u32 *rsx_cmd_reserve(u32 words)
 {
-    gcmContextData *c = s_ctx;
+    gcmContextData *c = g_rsx_ctx;
     u32 *p;
     if (!c)
         return NULL;
@@ -560,8 +564,8 @@ u32 g_ring_span_min = 0xFFFFFFFFu;
 int rsx_ring_low(void)
 {
     size_t left;
-    if (!s_ctx) return 0;
-    left = (size_t)((u8 *)s_ctx->end - (u8 *)s_ctx->current);
+    if (!g_rsx_ctx) return 0;
+    left = (size_t)((u8 *)g_rsx_ctx->end - (u8 *)g_rsx_ctx->current);
     g_ring_low_tests++;
     if ((u32)left < g_ring_span_min) g_ring_span_min = (u32)left;
     if (left < (64u * 1024u)) { g_ring_low_hits++; return 1; }
@@ -577,11 +581,11 @@ int rsx_debug_state(char *out, unsigned cap)
     u32 put, get, ref, i;
     void *at = NULL;
     int k;
-    if (!ctrl || !s_ctx)
+    if (!ctrl || !g_rsx_ctx)
         return snprintf(out, cap, "rsx: no context\n");
     put = ctrl->put; get = ctrl->get; ref = ctrl->ref;
     k = snprintf(out, cap, "rsx put=%08x get=%08x ref=%08x ring=%p..%p cur=%p\n", put, get, ref,
-                 (void *)s_ctx->begin, (void *)s_ctx->end, (void *)s_ctx->current);
+                 (void *)g_rsx_ctx->begin, (void *)g_rsx_ctx->end, (void *)g_rsx_ctx->current);
     if (gcmIoOffsetToAddress(get, &at) == 0 && at && k > 0 && (unsigned)k < cap) {
         const u32 *w = (const u32 *)at;
         k += snprintf(out + k, cap - k, "at get:");
@@ -756,7 +760,7 @@ static void rsx_change_size(int lines)
     u32 i;
     s32 rc = 0;
 
-    if (!rsx_tile_wait_idle(s_ctx)) {
+    if (!rsx_tile_wait_idle(g_rsx_ctx)) {
         LOG_ERROR(LOG_VIDEO, "rsx: not idle, the picture keeps its size");
         s_drawn_lines = lines;
         return;
@@ -876,10 +880,10 @@ int rsx_video_init(void)
         return -1;
     }
 
-    s_ctx = NULL;
+    g_rsx_ctx = NULL;
     g_rsx_init_step = "rsxInit";
-    rc = rsxInit(&s_ctx, CB_SIZE, HOST_SIZE, host);
-    if (rc != 0 || !s_ctx) {
+    rc = rsxInit(&g_rsx_ctx, CB_SIZE, HOST_SIZE, host);
+    if (rc != 0 || !g_rsx_ctx) {
         LOG_ERROR(LOG_VIDEO, "rsx: rsxInit failed: %08x", (unsigned)rc);
         return -1;
     }
@@ -906,9 +910,9 @@ int rsx_video_init(void)
      * about when the 1 MiB command ring first wraps, and it does so with the
      * SPU path disabled entirely. That is the shape of a bad call, not of a
      * missing fence. Off by default until the alternative below is measured. */
-    if (s_ctx->callback) {
-        s_ring_cb_prev = (u32)(u64)(uintptr_t)s_ctx->callback;
-        s_ctx->callback = (gcmContextCallback)__get_opd32(rsx_ring_wrap_fenced);
+    if (g_rsx_ctx->callback) {
+        s_ring_cb_prev = (u32)(u64)(uintptr_t)g_rsx_ctx->callback;
+        g_rsx_ctx->callback = (gcmContextCallback)__get_opd32(rsx_ring_wrap_fenced);
         printf("[gfx] ring-wrap fence installed (gcm callback %08x)\n", (unsigned)s_ring_cb_prev);
     } else {
         /* No callback to chain to means we cannot make the wrap safe, and
@@ -1146,7 +1150,7 @@ ring_hook_done:;
         u32 zc_h = align_up_u32(rsx_efb_height(), GCM_ZCULL_ALIGN_HEIGHT);
 
         g_rsx_init_step = "tile wait idle";
-        if (!rsx_tile_wait_idle(s_ctx))
+        if (!rsx_tile_wait_idle(g_rsx_ctx))
             LOG_ERROR(LOG_VIDEO,
                       "rsx: RSX did not report idle before the tile binds; "
                       "binding anyway");
@@ -1180,7 +1184,7 @@ ring_hook_done:;
                       "RAM; zcull disabled",
                       (unsigned)zc_w, (unsigned)zc_h,
                       (unsigned)GCM_ZCULL_RAM_SIZE_MAX);
-        } else {
+        } else if (USE_ZCULL) {
             rc = gcmBindZcull((u8)ZCULL_REGION, g_rsx.depth_offset,
                               zc_w, zc_h, 0 /* cullStart */,
                               GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1,
@@ -1304,7 +1308,7 @@ ring_hook_done:;
      * a flip reinitialises the RSX context and every one of these has to be
      * re-issued each frame -- see rsx_emit_raw_defaults above. */
     rsx_emit_raw_defaults();
-    rsx_flush_fenced(s_ctx);
+    rsx_flush_fenced(g_rsx_ctx);
 
     /* Without a flip mode the display engine never retires a queued flip, so
      * gcmGetFlipStatus never clears and anything waiting on it waits forever.
@@ -1481,9 +1485,9 @@ void rsx_zcull_before_clear(void)
 {
     if (!rsx_zcull_active())
         return;
-    rsxSetZCullControl(s_ctx, GCM_ZCULL_LESS, GCM_ZCULL_LONES);
-    rsxSetZCullLimit(s_ctx, 0x100, 0x100);
-    rsxSetSCullControl(s_ctx, GCM_SCULL_SFUNC_ALWAYS, 0, 0);
+    rsxSetZCullControl(g_rsx_ctx, GCM_ZCULL_LESS, GCM_ZCULL_LONES);
+    rsxSetZCullLimit(g_rsx_ctx, 0x100, 0x100);
+    rsxSetSCullControl(g_rsx_ctx, GCM_SCULL_SFUNC_ALWAYS, 0, 0);
     /* A Zcull region only becomes valid off the back of a HARDWARE FAST
      * clear, never off the quad-clear fallback, and one of the fast-clear
      * preconditions is that the stencil mask is all-or-nothing. 0xff is the
@@ -1491,7 +1495,7 @@ void rsx_zcull_before_clear(void)
      * redundant the moment the GX path starts driving stencil -- at which
      * point the failure would be a silent loss of all culling rather than
      * anything visible. */
-    rsxSetStencilMask(s_ctx, 0xff);
+    rsxSetStencilMask(g_rsx_ctx, 0xff);
 }
 
 void rsx_zcull_after_depth_clear(void)
@@ -1501,13 +1505,13 @@ void rsx_zcull_after_depth_clear(void)
     /* Clear the Zcull RAM from the same clear-depth value the surface clear
      * just used, so the hierarchical representation and the depth buffer agree
      * rather than the former holding whatever the previous frame left. */
-    rsxSetClearZCullSurface(s_ctx, GCM_TRUE, GCM_TRUE);
+    rsxSetClearZCullSurface(g_rsx_ctx, GCM_TRUE, GCM_TRUE);
     /* Left disabled. A live Luigi Circuit frame with the depth test forced
      * off and every fragment forced red still wrote zero pixels for every
      * draw of 5 or more vertices, while the 4-vertex HUD kept covering the
      * screen. Zcull is the rejector that runs ahead of the fragment shader
      * and does not follow rsxSetDepthTestEnable. Fill rate is not the frame. */
-    rsxSetZCullEnable(s_ctx, GCM_FALSE, GCM_FALSE);
+    rsxSetZCullEnable(g_rsx_ctx, GCM_FALSE, GCM_FALSE);
 }
 
 /* Enabled by default unless /dev_hdd0/tmp/dolphin-noefbsurf.txt is present.
@@ -1584,7 +1588,7 @@ static void fit_picture(gcmContextData *c, u32 from, u32 from_pitch, u32 sw, u32
 
 void rsx_efb_to_display(void)
 {
-    gcmContextData *c = s_ctx;
+    gcmContextData *c = g_rsx_ctx;
 
     rsx_batch_flush();
 
@@ -1668,7 +1672,7 @@ void rsx_frame_begin(void)
     s.height = (u16)rsx_efb_height();
     s.x = s.y = 0;
 
-    rsxSetSurface(s_ctx, &s);
+    rsxSetSurface(g_rsx_ctx, &s);
 
     /* ---- PER-FRAME RSX CONTEXT RESET ----
      * The flip that ended the previous frame reinitialised the RSX context
@@ -1686,7 +1690,7 @@ void rsx_frame_begin(void)
      * that NV40TCL_CONTROL0 carries unconditionally and that nothing else in
      * this process writes.  Emitted here, before any per-draw depth state, so a
      * draw's own depth func / test / write always wins. */
-    rsxSetDepthFormat(s_ctx, GCM_DEPTH_FORMAT_FIXED);
+    rsxSetDepthFormat(g_rsx_ctx, GCM_DEPTH_FORMAT_FIXED);
 
     /* The scissor bounds the clear as well as drawing, so it has to cover the
      * frame or a clear silently does nothing. The viewport transform maps
@@ -1696,12 +1700,12 @@ void rsx_frame_begin(void)
         f32 scale[4], offset[4];
         f32 w = (f32)g_rsx.width, h = (f32)g_rsx.height;
 
-        rsxSetScissor(s_ctx, 0, 0, (u16)rsx_efb_width(), (u16)rsx_efb_height());
+        rsxSetScissor(g_rsx_ctx, 0, 0, (u16)rsx_efb_width(), (u16)rsx_efb_height());
         /* Smooth shading, explicitly. A flat shade model takes the whole
          * primitive's colour from one vertex, which renders a perfectly
          * uniform triangle -- indistinguishable from an interpolant that is
          * not varying, and not something any counter reports. */
-        rsxSetShadeModel(s_ctx, GCM_SHADE_MODEL_SMOOTH);
+        rsxSetShadeModel(g_rsx_ctx, GCM_SHADE_MODEL_SMOOTH);
 
         /* The rest of the state block every working PSL1GHT sample sets each
          * frame (rsxtest's setDrawEnv/drawFrame). The GPU state after the
@@ -1709,23 +1713,23 @@ void rsx_frame_begin(void)
          * rsxInit resets it -- the lv2 driver only builds the command ring.
          * Every register here is one the samples consider necessary, so all of
          * them are set rather than guessing which one matters. */
-        rsxSetColorMaskMrt(s_ctx, 0);
-        rsxSetZMinMaxControl(s_ctx, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+        rsxSetColorMaskMrt(g_rsx_ctx, 0);
+        rsxSetZMinMaxControl(g_rsx_ctx, GCM_FALSE, GCM_TRUE, GCM_FALSE);
         {
             unsigned cl;
             for (cl = 0; cl < 8; cl++)
-                rsxSetViewportClip(s_ctx, (u8)cl,
+                rsxSetViewportClip(g_rsx_ctx, (u8)cl,
                                    (u16)rsx_efb_width(), (u16)rsx_efb_height());
         }
-        rsxSetUserClipPlaneControl(s_ctx,
+        rsxSetUserClipPlaneControl(g_rsx_ctx,
                                    GCM_USER_CLIP_PLANE_DISABLE,
                                    GCM_USER_CLIP_PLANE_DISABLE,
                                    GCM_USER_CLIP_PLANE_DISABLE,
                                    GCM_USER_CLIP_PLANE_DISABLE,
                                    GCM_USER_CLIP_PLANE_DISABLE,
                                    GCM_USER_CLIP_PLANE_DISABLE);
-        rsxSetFrontFace(s_ctx, GCM_FRONTFACE_CCW);
-        rsxSetColorMask(s_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G |
+        rsxSetFrontFace(g_rsx_ctx, GCM_FRONTFACE_CCW);
+        rsxSetColorMask(g_rsx_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G |
                                GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
 
         /* Y is flipped: the RSX's origin is top-left, clip space is bottom-up. */
@@ -1744,7 +1748,7 @@ void rsx_frame_begin(void)
         offset[1] =  h * 0.5f;
         offset[2] =  1.0f;
         offset[3] =  0.0f;
-        rsxSetViewport(s_ctx, 0, 0, (u16)g_rsx.width, (u16)g_rsx.height,
+        rsxSetViewport(g_rsx_ctx, 0, 0, (u16)g_rsx.width, (u16)g_rsx.height,
                        0.0f, 1.0f, scale, offset);
     }
 
@@ -1762,19 +1766,19 @@ void rsx_clear(u32 argb)
     rsx_batch_flush();
     if (!g_rsx.inited)
         return;
-    rsxSetClearColor(s_ctx, argb);
-    rsxSetClearDepthStencil(s_ctx, 0xffffff00);
+    rsxSetClearColor(g_rsx_ctx, argb);
+    rsxSetClearDepthStencil(g_rsx_ctx, 0xffffff00);
     /* A surface clear is gated by the write masks. The colour mask is
      * re-armed just above for exactly this reason; depth needs the same or
      * the Z clear silently does nothing. */
-    rsxSetDepthWriteEnable(s_ctx, GCM_TRUE);
+    rsxSetDepthWriteEnable(g_rsx_ctx, GCM_TRUE);
     /* Copy clears used to be the colour clear, and they ran through
      * rsxClearSurface, which empties the whole surface. Mid-frame that erased
      * Luigi Circuit and left the HUD, which is drawn afterwards. They are
      * depth-only now, so the once-per-frame clear here is what empties colour. */
-    rsxSetColorMask(s_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G |
+    rsxSetColorMask(g_rsx_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G |
                            GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
-    rsxClearSurface(s_ctx, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B |
+    rsxClearSurface(g_rsx_ctx, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B |
                            GCM_CLEAR_A | GCM_CLEAR_Z | GCM_CLEAR_S);
     rsx_zcull_after_depth_clear();
 }
@@ -1791,7 +1795,7 @@ void rsx_frame_end(void)
      * back to the old command-stream flip.  Losing the picture because a label
      * address was unavailable would be a poor trade. */
     if (!s_handlers_up) {
-        if (gcmSetFlip(s_ctx, (u8)g_rsx.current) == 0) {
+        if (gcmSetFlip(g_rsx_ctx, (u8)g_rsx.current) == 0) {
             s_buf_flipped = (u32)g_rsx.current;
             g_rsx.last_queued = g_rsx.current;
             /* An RSX-side wait, not a PPU one: "This function blocks RSX(TM)
@@ -1799,8 +1803,8 @@ void rsx_frame_end(void)
              * threads will not be blocked" (cellGcmSetWaitFlip).  It is what
              * keeps this degraded path off the displayed surface without
              * reintroducing a CPU stall. */
-            gcmSetWaitFlip(s_ctx);
-            rsx_flush_fenced(s_ctx);
+            gcmSetWaitFlip(g_rsx_ctx);
+            rsx_flush_fenced(g_rsx_ctx);
         }
         g_rsx.current = (g_rsx.current + 1) % RSX_BUFFERS;
         g_rsx.frames++;
@@ -1812,11 +1816,11 @@ void rsx_frame_end(void)
      * does, from the VBlank interrupt, once this command has been executed.
      * The library queue is 8 deep and a full queue is an error, not a stall. */
     g_rsx.last_queued = g_rsx.current;   /* the buffer with the newest pixels */
-    qid = (s32)gcmSetPrepareFlip(s_ctx, (u8)g_rsx.current);
+    qid = (s32)gcmSetPrepareFlip(g_rsx_ctx, (u8)g_rsx.current);
     if (qid < 0 || qid > 7) {
         /* Queue full.  Drop this present rather than sleep: the next frame's
          * PrepareFlip will succeed once the interrupt has drained one. */
-        rsx_flush_fenced(s_ctx);
+        rsx_flush_fenced(g_rsx_ctx);
         s_present_drops++;
         g_rsx.frames++;
         return;
@@ -1835,8 +1839,8 @@ void rsx_frame_end(void)
     s_queued++;
     s_queue[s_queued & 7u] = ((u32)g_rsx.current << 8) | (u32)qid;
     __asm__ volatile("lwsync" ::: "memory");
-    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_PREPARED, s_queued);
-    rsx_flush_fenced(s_ctx);
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_PREPARED, s_queued);
+    rsx_flush_fenced(g_rsx_ctx);
 
     g_rsx.frames++;
 
@@ -1883,8 +1887,8 @@ int rsx_probe_alive(void)
 
     /* The back end writes the label only after it has actually retired the
      * command, so observing the value proves the RSX consumed our buffer. */
-    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_INDEX, want);
-    rsx_flush_fenced(s_ctx);
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_INDEX, want);
+    rsx_flush_fenced(g_rsx_ctx);
 
     while (*label != want && polls++ < 2000)
         usleep(200);
@@ -2076,10 +2080,10 @@ int rsx_present_cpu(int buffer)
      * which buffer is arriving or it would retire the wrong ones. */
     s_buf_flipped = (u32)buffer;
     s_buf_busy[buffer] = 1u;
-    if (gcmSetFlip(s_ctx, (u8)buffer) != 0)
+    if (gcmSetFlip(g_rsx_ctx, (u8)buffer) != 0)
         return 0;
-    rsx_flush_fenced(s_ctx);
-    gcmSetWaitFlip(s_ctx);
+    rsx_flush_fenced(g_rsx_ctx);
+    gcmSetWaitFlip(g_rsx_ctx);
     while (gcmGetFlipStatus() != 0 && polls++ < 1000)
         usleep(200);
     if (polls >= 1000)
@@ -2107,8 +2111,8 @@ int rsx_wait_idle(void)
         return 0;
     *label = 0;
 
-    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_INDEX, want);
-    rsx_flush_fenced(s_ctx);
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_INDEX, want);
+    rsx_flush_fenced(g_rsx_ctx);
 
     /* PHASE PROFILE: asleep waiting for the RSX to drain the frame it was
      * given.  Non-zero here means GPU bound, not vsync bound. */
@@ -2128,12 +2132,19 @@ void rsx_set_vertex_base(struct _gcmCtxData *c, u32 base_offset)
         return;
     /* Raw method: reserve through rsxSetNopCommand so the ring-wrap callback
      * runs if it must, then write over the reservation (see
-     * rsx_emit_raw_defaults). */
-    rsxSetNopCommand(c, 3);
-    c->current -= 3;
-    *c->current++ = (2u << 18) | NV40_VERTEX_DATA_BASE_OFFSET;
-    *c->current++ = base_offset;
-    *c->current++ = 0;                   /* base index */
+     * rsx_emit_raw_defaults). The place is read once: each store to it would
+     * be loaded back at once, 40 cycles a time. */
+    if (c->current + 3 > c->end) {
+        rsxSetNopCommand(c, 3);
+        c->current -= 3;
+    }
+    {
+        u32 *const p = (u32 *)c->current;
+        p[0] = (2u << 18) | NV40_VERTEX_DATA_BASE_OFFSET;
+        p[1] = base_offset;
+        p[2] = 0;                        /* base index */
+        c->current = p + 3;
+    }
 }
 
 /* Label 64: the frame fence. Clear of 65/66.. (presentation) and 255 (the
@@ -2221,7 +2232,7 @@ void rsx_fence_emit(u32 serial)
         s_lag_queued_tb[serial % LAG_SLOTS] = timebase();
         s_lag_last_queued = serial;
     }
-    rsxSetWriteBackendLabel(s_ctx, RSX_LABEL_FENCE, serial);
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_FENCE, serial);
     lag_observe();
 }
 
@@ -2240,7 +2251,7 @@ int rsx_fence_wait(u32 serial)
     if ((s32)(*l - serial) >= 0)
         return 1;
     rsx_fence_emit(serial);
-    rsx_flush_fenced(s_ctx);
+    rsx_flush_fenced(g_rsx_ctx);
     /* 200 us apart: the PPU's cache-inhibited loads of RSX-written memory
      * need >= 30 us spacing (RSX Users Manual), and a frame is 16 ms. */
     while ((s32)(*l - serial) < 0 && polls++ < 500) {
@@ -2300,20 +2311,20 @@ static u32 *s_cmd_mark;
 
 void rsx_cmd_mark(void)
 {
-    s_cmd_mark = s_ctx ? s_ctx->current : NULL;
+    s_cmd_mark = g_rsx_ctx ? g_rsx_ctx->current : NULL;
 }
 
 u32 rsx_cmd_since_mark(u32 *out, u32 max_words)
 {
     u32 n = 0;
     const u32 *p;
-    if (!s_ctx || !s_cmd_mark)
+    if (!g_rsx_ctx || !s_cmd_mark)
         return 0;
     /* If the ring wrapped through the callback, current is behind the mark and
      * the segment is not contiguous; report nothing rather than garbage. */
-    if (s_ctx->current < s_cmd_mark)
+    if (g_rsx_ctx->current < s_cmd_mark)
         return 0;
-    for (p = s_cmd_mark; p < s_ctx->current && n < max_words; p++)
+    for (p = s_cmd_mark; p < g_rsx_ctx->current && n < max_words; p++)
         out[n++] = *p;
     return n;
 }
@@ -2411,7 +2422,7 @@ void rsx_video_shutdown(void)
      * attached to it. This runs on the exit path (and before a relaunch),
      * which is exactly when the next process would inherit them. */
     if (g_rsx.tiled || g_rsx.zcull) {
-        rsx_tile_wait_idle(s_ctx);
+        rsx_tile_wait_idle(g_rsx_ctx);
         if (g_rsx.zcull)
             gcmUnbindZcull((u8)ZCULL_REGION);
         if (g_rsx.tiled) {
