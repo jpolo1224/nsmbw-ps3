@@ -15,7 +15,7 @@
 extern "C" {
 extern const uint8_t ps3_game_code[];
 extern const uint32_t ps3_game_tables[];
-void ps3_hle_entry(); void ps3_trap_entry();
+void ps3_hle_entry(); void ps3_trap_entry(); void ps3_fast_entry();
 uint64_t ps3_r2(); uint64_t ps3_r13();
 }
 
@@ -91,9 +91,9 @@ void ps3_start_runtime() {
 // After the game's files are in memory: the block its code shares with us.
 void ps3_start_shared_block() {
     std::memset(reinterpret_cast<void*>(uintptr_t(CTX)), 0, 0xD00);
-    at<uint32_t>(HLE) = entry(ps3_hle_entry); at<uint32_t>(TRAP) = entry(ps3_trap_entry);
+    at<uint32_t>(HLE) = entry(ps3_hle_entry); at<uint32_t>(TRAP) = entry(ps3_trap_entry); at<uint32_t>(CTX + 0x648) = entry(ps3_fast_entry);
     at<uint32_t>(FIFO) = uint32_t(uintptr_t(s_fifo)); at<float>(ONE) = 1.0f; {   // the ends of the packed numbers' ranges (tools/lift/lift.h: LIMIT)
-        static const float limit[8] = {255.0f, 0.0f, 65535.0f, 0.0f, 127.0f, -128.0f, 32767.0f, -32768.0f}; for (int i = 0; i < 8; i++) at<float>(CTX + 0x160 + 4 * i) = limit[i]; at<float>(CTX + 0x180) = 1.0f / 32; at<float>(CTX + 0x188) = 1.0f / 256; }
+        static const float limit[8] = {255.0f, 0.0f, 65535.0f, 0.0f, 127.0f, -128.0f, 32767.0f, -32768.0f}; for (int i = 0; i < 8; i++) at<float>(CTX + 0x160 + 4 * i) = limit[i]; for (int i = 0; i < 16; i++) { at<float>(CTX + 0x180 + 4 * i) = std::ldexp(1.0f, -i); at<float>(CTX + 0x1C0 + 4 * i) = std::ldexp(1.0f, i); } }
      at<uint32_t>(MSR) = 0x8000u | 0x2000u | 0x30u;
     at<uint32_t>(HOST_TOC) = uint32_t(ps3_r2()); at<uint32_t>(HOST_TLS) = uint32_t(ps3_r13());
 }
