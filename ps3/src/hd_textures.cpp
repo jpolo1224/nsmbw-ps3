@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 #include <rsx/rsx.h>
+#include "../gx/src/video/rsx/vram.h"  // after rsx.h: all graphics memory is handed out by the renderer
 
 namespace {
 struct Hd { void* data; HdView v; uint32_t drawn, bytes, again; bool asked, useless; };
