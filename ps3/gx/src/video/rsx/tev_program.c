@@ -14,6 +14,21 @@
 #include "tev_program.h"
 
 extern unsigned g_tev_intensity_maps;
+unsigned g_tev_proj_coords;     /* coordinates that come undivided, with q in w */
+
+/* Interpolated coordinate `c`; one with a q of its own is divided into `reg`. */
+static FPSrc coord_input(FPEmitter *e, unsigned c, unsigned reg)
+{
+    if (!(g_tev_proj_coords >> c & 1u))
+        return fp_input(FP_IN_TEX(c));
+    fp_emit(e, FP_OP_RCP, reg, FP_MASK_W, FP_PREC_FP32, 0,
+            fp_swizzle(fp_input(FP_IN_TEX(c)), 3, 3, 3, 3), fp_none(), fp_none());
+    fp_emit(e, FP_OP_MUL, reg, FP_MASK_X | FP_MASK_Y, FP_PREC_FP32, 0,
+            fp_input(FP_IN_TEX(c)), fp_swizzle(fp_temp(reg), 3, 3, 3, 3), fp_none());
+    fp_emit(e, FP_OP_MOV, reg, FP_MASK_Z | FP_MASK_W, FP_PREC_FP32, 0,
+            fp_imm(1.0f, 1.0f, 1.0f, 1.0f), fp_none(), fp_none());
+    return fp_temp(reg);
+}
 #include "gx_features.h"
 
 #include <string.h>
@@ -187,6 +202,118 @@ static FPSrc alpha_arg(unsigned arg, const TevStageSrc *src)
     }
 }
 
+/* Inputs a, b and c of a combiner are the low 8 bits of a register, without a
+ * sign; only d keeps all 11 bits. A game may so set a register to -12 and mean
+ * 244 (Galaxy 2 tints its scenery that way: taken as -12 the pine trees are
+ * black). Done here for the values the game loaded and no stage has replaced.
+ * `held`: bit r colour, bit 4 + r alpha of register r (prev, c0, c1, c2). */
+static float low_byte(float v)
+{
+    int n = (int)(v * 255.0f + (v < 0.0f ? -0.5f : 0.5f));
+    return (float)(n & 255) / 255.0f;
+}
+
+static FPSrc loaded_arg(FPSrc as_is, const float v[4], int alpha)
+{
+    float r = low_byte(v[0]), g = low_byte(v[1]), b = low_byte(v[2]), a = low_byte(v[3]);
+    if (alpha)
+        return v[3] >= 0.0f && v[3] <= 1.0f ? as_is : fp_imm(a, a, a, a);
+    if (v[0] >= 0.0f && v[0] <= 1.0f && v[1] >= 0.0f && v[1] <= 1.0f && v[2] >= 0.0f && v[2] <= 1.0f)
+        return as_is;
+    return fp_imm(r, g, b, a);
+}
+
+static FPSrc color_arg8(unsigned arg, const TevStageSrc *src, const BPState *bp, unsigned held)
+{
+    FPSrc s = color_arg(arg, src);
+    if (arg <= TEV_CC_C2_A) {   /* prev, prev a, c0, c0 a, ... */
+        unsigned r = arg >> 1, alpha = arg & 1u;
+        if (held >> (r + (alpha ? 4u : 0u)) & 1u)
+            return loaded_arg(s, bp->tev_reg[r], (int)alpha);
+    }
+    return s;
+}
+
+static FPSrc alpha_arg8(unsigned arg, const TevStageSrc *src, const BPState *bp, unsigned held)
+{
+    FPSrc s = alpha_arg(arg, src);
+    return arg <= TEV_AC_C2 && (held >> (4u + arg) & 1u) ? loaded_arg(s, bp->tev_reg[arg], 1) : s;
+}
+
+/* What a value can be at most and at least, from what the material says. The
+ * last stage's result leaves the pipeline as its low 8 bits as well: a hole in
+ * Mario's eyelids is alpha 383, which is 127 and fails the alpha test. Only a
+ * program whose result can leave 0..1 carries the instructions for that. */
+static float bias_value(unsigned bias);
+static float scale_value(unsigned scale);
+typedef struct { float lo, hi; } Range;
+
+static Range range_of(float lo, float hi) { Range r; r.lo = lo; r.hi = hi; return r; }
+static Range range_rgb(const float v[4])
+{
+    Range r = range_of(v[0], v[0]);
+    unsigned k;
+    for (k = 1; k < 3; k++) { if (v[k] < r.lo) r.lo = v[k]; if (v[k] > r.hi) r.hi = v[k]; }
+    return r;
+}
+
+/* An operand's range; `low8`: read as its low 8 bits (inputs a, b and c). */
+static Range color_range(unsigned arg, const Range rgb[4], const Range al[4], Range konst, unsigned held, int low8)
+{
+    if (arg <= TEV_CC_C2_A) {
+        unsigned r = arg >> 1, alpha = arg & 1u;
+        Range v = alpha ? al[r] : rgb[r];
+        if (low8 && (held >> (r + (alpha ? 4u : 0u)) & 1u) && (v.lo < 0.0f || v.hi > 1.0f)) return range_of(0.0f, 1.0f);
+        return v;
+    }
+    switch (arg) {
+    case TEV_CC_ONE:   return range_of(1.0f, 1.0f);
+    case TEV_CC_HALF:  return range_of(0.5f, 0.5f);
+    case TEV_CC_KONST: return konst;
+    case TEV_CC_ZERO:  return range_of(0.0f, 0.0f);
+    default:           return range_of(0.0f, 1.0f);   /* a texture, a colour */
+    }
+}
+
+static Range alpha_range(unsigned arg, const Range al[4], Range konst, unsigned held, int low8)
+{
+    if (arg <= TEV_AC_C2) {
+        if (low8 && (held >> (4u + arg) & 1u) && (al[arg].lo < 0.0f || al[arg].hi > 1.0f)) return range_of(0.0f, 1.0f);
+        return al[arg];
+    }
+    if (arg == TEV_AC_KONST) return konst;
+    if (arg == TEV_AC_ZERO) return range_of(0.0f, 0.0f);
+    return range_of(0.0f, 1.0f);
+}
+
+static Range combined_range(Range a, Range b, Range c, Range d, unsigned bias, unsigned scale, int subtract, int clamp)
+{
+    Range r;
+    float k, s;
+    unsigned n;
+    if (bias == TEV_BIAS_COMPARE) {
+        r = range_of(d.lo + (c.lo < 0.0f ? c.lo : 0.0f), d.hi + (c.hi > 0.0f ? c.hi : 0.0f));
+    } else {
+        /* a + c * (b - a) is largest and smallest at a corner */
+        Range l = range_of(1e9f, -1e9f);
+        for (n = 0; n < 8u; n++) {
+            float x = n & 1u ? a.hi : a.lo, y = n & 2u ? b.hi : b.lo, z = n & 4u ? c.hi : c.lo, v = x + z * (y - x);
+            if (v < l.lo) l.lo = v;
+            if (v > l.hi) l.hi = v;
+        }
+        k = bias_value(bias); s = scale_value(scale);
+        r = subtract ? range_of((d.lo - l.hi + k) * s, (d.hi - l.lo + k) * s) : range_of((d.lo + l.lo + k) * s, (d.hi + l.hi + k) * s);
+    }
+    if (clamp) {
+        r.lo = r.lo < 0.0f ? 0.0f : r.lo > 1.0f ? 1.0f : r.lo;
+        r.hi = r.hi < 0.0f ? 0.0f : r.hi > 1.0f ? 1.0f : r.hi;
+    } else {
+        if (r.lo < -4.0156863f) r.lo = -4.0156863f;
+        if (r.hi > 4.0117648f) r.hi = 4.0117648f;
+    }
+    return r;
+}
+
 static unsigned dest_reg(unsigned dest)
 {
     switch (dest) {
@@ -284,6 +411,18 @@ static void tev_clamp_unclamped(FPEmitter *e, unsigned dst, unsigned mask,
     emit_op(e, FP_OP_MIN, dst, mask, FP_PREC_FP16, 0,
             fp_temp(dst), fp_imm(4.0117648f, 4.0117648f,
                                  4.0117648f, 4.0117648f), fp_none());
+}
+
+/* v -> its low 8 bits, for a result that may lie outside 0..1. Half a step is
+ * added first and taken off again, so that a hair under 0 does not become 1. */
+static void emit_low8(FPEmitter *e, unsigned reg, unsigned mask)
+{
+    const float h = 0.5f / 255.0f, d = 255.0f / 256.0f, m = 256.0f / 255.0f;
+    fp_emit(e, FP_OP_ADD, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_imm(h, h, h, h), fp_none());
+    fp_emit(e, FP_OP_MUL, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_imm(d, d, d, d), fp_none());
+    fp_emit(e, FP_OP_FRC, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_none(), fp_none());
+    fp_emit(e, FP_OP_MUL, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_imm(m, m, m, m), fp_none());
+    fp_emit(e, FP_OP_ADD, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_imm(-h, -h, -h, -h), fp_none());
 }
 
 /* TEV COMPARE MODE.
@@ -607,7 +746,7 @@ static void emit_ind_fetches(FPEmitter *e, const BPState *bp, unsigned lookups)
             continue;
         map   = bp->ind_stage[i].map & 7u;
         coord = ind_lookup_coord(bp, i);
-        c = fp_input(FP_IN_TEX(coord));
+        c = coord_input(e, coord, TEV_REG_IND(i));
         /* The lookup's own coordinate is divided by a power of two first,
          * which is how a title samples a small distortion map with a
          * coordinate generated for a much larger surface texture. */
@@ -739,7 +878,7 @@ static FPSrc emit_ind_coord(FPEmitter *e, const BPState *bp, unsigned n,
     const BPTevStage *st = &bp->tev[n];
     const BPTevIndirect *ti = &bp->tevind[n];
     const BPTexture *tx = &bp->tex[st->tex_map & 7u];
-    FPSrc uv = fp_input(FP_IN_TEX(st->tex_coord & 7u));
+    FPSrc uv = coord_input(e, st->tex_coord & 7u, TEV_REG_PUV);
     float tw = tx->width  ? (float)tx->width  : 1.0f;
     float th = tx->height ? (float)tx->height : 1.0f;
     float mod_s = ind_wrap_modulus(ti->wrap_s);
@@ -1046,6 +1185,26 @@ u32 tev_texcoord_mask(const BPState *bp)
 
 /* ------------------------------------------------------------------ */
 
+/* Colour register c0 with the corners instead of in the program (tev_program.h). */
+unsigned g_tev_carry;
+static unsigned tev_colors_read(const BPState *bp, unsigned stages);
+
+int tev_carried_value(const BPState *bp, u32 *rgba)
+{
+    /* From the registers as written, eleven bits with a sign each: a colour that is within 0..255 has the upper three clear. */
+    const u32 ra = bp->tev_last[0][2], bg = bp->tev_last[0][3];
+    if ((ra | bg) & 0x700700u) return 0;
+    *rgba = (ra & 0xFFu) << 24 | (bg >> 12 & 0xFFu) << 16 | (bg & 0xFFu) << 8 | (ra >> 12 & 0xFFu);
+    return 1;
+}
+
+int tev_can_carry(const BPState *bp)
+{
+    const unsigned stages = bp_tev_stage_count(bp);
+    return bp->genmode.num_texgens <= TEV_CARRY_COORD && (tev_colors_read(bp, stages) & 0x22u) &&
+           !(tev_texcoord_mask(bp) >> TEV_CARRY_COORD & 1u);
+}
+
 int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
 {
     unsigned stages = bp_tev_stage_count(bp);
@@ -1053,7 +1212,15 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
     u32 before_words = e->used;
     unsigned instructions = 0;
     int konst_on = (g_gx_state_mask & GX_STATE_KONST) != 0;
+    unsigned held = 0xFFu;      /* registers still as the game loaded them */
     TevIndPlan plan;
+    Range rgb_r[4], al_r[4];    /* what each register can hold by now */
+
+    for (i = 0; i < 4; i++) {
+        rgb_r[i] = range_rgb(bp->tev_reg[i]);
+        al_r[i] = range_of(bp->tev_reg[i][3], bp->tev_reg[i][3]);
+    }
+    if (g_tev_carry) rgb_r[1] = al_r[1] = range_of(0.0f, 1.0f);
 
     if (info)
         memset(info, 0, sizeof *info);
@@ -1071,6 +1238,11 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
         static const unsigned reg_for[4] = {
             TEV_REG_PREV, TEV_REG_C0, TEV_REG_C1, TEV_REG_C2
         };
+        if (i == 1u && g_tev_carry) {
+            fp_emit(e, FP_OP_MOV, reg_for[i], FP_MASK_ALL, FP_PREC_FP32, 0,
+                    fp_input(FP_IN_TEX(TEV_CARRY_COORD)), fp_none(), fp_none());
+            continue;
+        }
         fp_emit(e, FP_OP_MOV, reg_for[i], FP_MASK_ALL, FP_PREC_FP32, 0,
                 fp_imm(bp->tev_reg[i][0], bp->tev_reg[i][1],
                        bp->tev_reg[i][2], bp->tev_reg[i][3]),
@@ -1095,8 +1267,13 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
         /* The indirect unit runs whether or not the stage samples anything:
          * it can still produce the alpha bump, and it still carries the
          * coordinate forward for a later stage to add to. */
+        /* what the sampler repeats by itself needs nothing here */
+        const u32 modes = g_tev_intensity_maps >> (16u + (st->tex_map & 7u)) & 1u ? 0u : bp->tex[st->tex_map & 7u].mode0;
+        const int by_fetch = !plan.live && (g_tev_proj_coords >> (st->tex_coord & 7u) & 1u) &&
+                             (modes & 3u) != 1u && (modes >> 2 & 3u) != 1u;   /* the fetch itself divides */
         FPSrc coord = plan.live ? emit_ind_coord(e, bp, i, &plan)
-                                : fp_input(FP_IN_TEX(st->tex_coord & 7u));
+                    : by_fetch || !st->tex_enable ? fp_input(FP_IN_TEX(st->tex_coord & 7u))
+                                : coord_input(e, st->tex_coord & 7u, TEV_REG_TMP0);
         FPSrc ras;
         u32 words_before = e->used;
         TevStageSrc src;
@@ -1116,20 +1293,15 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
         ras = bumped ? fp_temp(TEV_REG_BUMP) : ras_source(st->ras_channel);
 
         if (st->tex_enable) {
-            const BPTexture *tx = &bp->tex[st->tex_map & 7u];
-            unsigned wrap_s = tx->mode0 & 3u, wrap_t = (tx->mode0 >> 2) & 3u;
+            unsigned wrap_s = modes & 3u, wrap_t = (modes >> 2) & 3u;
 
             /* GX_REPEAT, in the program rather than only on the sampler.
              *
-             * Every texture this backend uploads is a *linear* RSX texture --
-             * it has to be, because Wii art is routinely a size the swizzled
-             * layout cannot express (233x167, 831x316, 8x167 on the title
-             * screen alone). The NV4x sampler treats a linear texture as a
-             * rectangle texture, and a rectangle texture clamps: the wrap mode
-             * written to the unit is accepted and then ignored. A title that
-             * tiles a 32x32 pattern thirty times down a full-screen quad --
-             * which is exactly what draw 3 of the Mario Kart Wii title screen
-             * does -- gets one stretched copy instead.
+             * Only for an image that lies in rows (gx_render.c, tex_native):
+             * the RSX's sampler does not repeat those, whatever the unit is
+             * told. It does with the others, and there this would be worse than
+             * needless: where the fraction jumps from 1 to 0 the sampler takes
+             * the smallest level, which draws a line along every edge.
              *
              * Taking the fractional part of the coordinate first reproduces
              * the repeat for the sampled texel, needs nothing from the
@@ -1155,7 +1327,7 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
                 coord = fp_temp(TEV_REG_TMP0);
             }
 
-            fp_emit_tex(e, FP_OP_TEX, TEV_REG_TEX, FP_MASK_ALL, FP_PREC_FP32, 0,
+            fp_emit_tex(e, by_fetch ? FP_OP_TXP : FP_OP_TEX, TEV_REG_TEX, FP_MASK_ALL, FP_PREC_FP32, 0,
                         st->tex_map & 7u, coord);
             if (g_tev_show_mode == 2 && i == 0)   /* diagnostic: keep stage 0's sample */
                 fp_emit(e, FP_OP_MOV, 14, FP_MASK_ALL, FP_PREC_FP32, 0,
@@ -1209,9 +1381,9 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
 
         /* Colour: .xyz only, so the alpha combiner's result is not disturbed. */
         emit_combiner(e, dest_reg(BITS(cc, TEV_CC_DEST_SHIFT, 2)), FP_MASK_XYZ,
-                      color_arg(BITS(cc, TEV_CC_A_SHIFT, TEV_CC_ARG_BITS), &src),
-                      color_arg(BITS(cc, TEV_CC_B_SHIFT, TEV_CC_ARG_BITS), &src),
-                      color_arg(BITS(cc, TEV_CC_C_SHIFT, TEV_CC_ARG_BITS), &src),
+                      color_arg8(BITS(cc, TEV_CC_A_SHIFT, TEV_CC_ARG_BITS), &src, bp, held),
+                      color_arg8(BITS(cc, TEV_CC_B_SHIFT, TEV_CC_ARG_BITS), &src, bp, held),
+                      color_arg8(BITS(cc, TEV_CC_C_SHIFT, TEV_CC_ARG_BITS), &src, bp, held),
                       color_arg(BITS(cc, TEV_CC_D_SHIFT, TEV_CC_ARG_BITS), &src),
                       BITS(cc, TEV_CC_BIAS_SHIFT, 2),
                       BITS(cc, TEV_CC_SCALE_SHIFT, 2),
@@ -1220,15 +1392,40 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
 
         /* Alpha: .w only, and its own independent operand encoding. */
         emit_combiner(e, dest_reg(BITS(ac, TEV_AC_DEST_SHIFT, 2)), FP_MASK_W,
-                      alpha_arg(BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), &src),
-                      alpha_arg(BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS), &src),
-                      alpha_arg(BITS(ac, TEV_AC_C_SHIFT, TEV_AC_ARG_BITS), &src),
+                      alpha_arg8(BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
+                      alpha_arg8(BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
+                      alpha_arg8(BITS(ac, TEV_AC_C_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
                       alpha_arg(BITS(ac, TEV_AC_D_SHIFT, TEV_AC_ARG_BITS), &src),
                       BITS(ac, TEV_AC_BIAS_SHIFT, 2),
                       BITS(ac, TEV_AC_SCALE_SHIFT, 2),
                       (int)BITS(ac, TEV_AC_SUB_SHIFT, 1),
                       (int)BITS(ac, TEV_AC_CLAMP_SHIFT, 1));
 
+        {   /* the ranges of what these two just wrote; both read the old ones */
+            float kc[4], ka[4];
+            Range krgb = range_of(-4.0f, 4.0f), kal = krgb, c, w;
+            if (konst_on) {
+                konst_value(bp, st->konst_color, 0, kc);
+                konst_value(bp, st->konst_alpha, 1, ka);
+                krgb = range_rgb(kc);
+                kal = range_of(ka[3], ka[3]);
+            }
+            c = combined_range(color_range(BITS(cc, TEV_CC_A_SHIFT, TEV_CC_ARG_BITS), rgb_r, al_r, krgb, held, 1),
+                               color_range(BITS(cc, TEV_CC_B_SHIFT, TEV_CC_ARG_BITS), rgb_r, al_r, krgb, held, 1),
+                               color_range(BITS(cc, TEV_CC_C_SHIFT, TEV_CC_ARG_BITS), rgb_r, al_r, krgb, held, 1),
+                               color_range(BITS(cc, TEV_CC_D_SHIFT, TEV_CC_ARG_BITS), rgb_r, al_r, krgb, held, 0),
+                               BITS(cc, TEV_CC_BIAS_SHIFT, 2), BITS(cc, TEV_CC_SCALE_SHIFT, 2),
+                               (int)BITS(cc, TEV_CC_SUB_SHIFT, 1), (int)BITS(cc, TEV_CC_CLAMP_SHIFT, 1));
+            w = combined_range(alpha_range(BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), al_r, kal, held, 1),
+                               alpha_range(BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS), al_r, kal, held, 1),
+                               alpha_range(BITS(ac, TEV_AC_C_SHIFT, TEV_AC_ARG_BITS), al_r, kal, held, 1),
+                               alpha_range(BITS(ac, TEV_AC_D_SHIFT, TEV_AC_ARG_BITS), al_r, kal, held, 0),
+                               BITS(ac, TEV_AC_BIAS_SHIFT, 2), BITS(ac, TEV_AC_SCALE_SHIFT, 2),
+                               (int)BITS(ac, TEV_AC_SUB_SHIFT, 1), (int)BITS(ac, TEV_AC_CLAMP_SHIFT, 1));
+            rgb_r[BITS(cc, TEV_CC_DEST_SHIFT, 2)] = c;
+            al_r[BITS(ac, TEV_AC_DEST_SHIFT, 2)] = w;
+        }
+        held &= ~(1u << BITS(cc, TEV_CC_DEST_SHIFT, 2) | 16u << BITS(ac, TEV_AC_DEST_SHIFT, 2));
         (void)words_before;
         if (e->overflow)
             break;
@@ -1250,6 +1447,11 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
         if (ad != TEV_REG_PREV)
             fp_emit(e, FP_OP_MOV, TEV_REG_PREV, FP_MASK_W, FP_PREC_FP32, 0,
                     fp_temp(ad), fp_none(), fp_none());
+        {
+            Range c = rgb_r[BITS(bp->tev[last].color_env, TEV_CC_DEST_SHIFT, 2)], w = al_r[BITS(bp->tev[last].alpha_env, TEV_AC_DEST_SHIFT, 2)];
+            if (c.lo < -0.001f || c.hi > 1.001f) emit_low8(e, TEV_REG_PREV, FP_MASK_XYZ);
+            if (w.lo < -0.001f || w.hi > 1.001f) emit_low8(e, TEV_REG_PREV, FP_MASK_W);
+        }
     }
 
     /* Fog last: GX applies it to the pipeline's output, after every stage and
@@ -1348,7 +1550,32 @@ int g_tev_show_red;
  * before it asks for a program; part of the program's identity. */
 unsigned g_tev_intensity_maps;
 
-u64 tev_state_hash(const BPState *bp)
+/* Which colours the game loaded are read by the program at all: bit r the
+ * colour, bit 4 + r the alpha of register r before a stage replaces it. The
+ * others change without the program changing, and Galaxy 2 leaves whatever the
+ * last material had in them: its title built 16 programs a picture for that. */
+static unsigned tev_colors_read(const BPState *bp, unsigned stages)
+{
+    unsigned held = 0xFFu, read = 0, i, k;
+    for (i = 0; i < stages && i < BP_MAX_TEV_STAGES; i++) {
+        const u32 cc = bp->tev[i].color_env, ac = bp->tev[i].alpha_env;
+        const unsigned ca[4] = { BITS(cc, TEV_CC_A_SHIFT, TEV_CC_ARG_BITS), BITS(cc, TEV_CC_B_SHIFT, TEV_CC_ARG_BITS),
+                                 BITS(cc, TEV_CC_C_SHIFT, TEV_CC_ARG_BITS), BITS(cc, TEV_CC_D_SHIFT, TEV_CC_ARG_BITS) };
+        const unsigned aa[4] = { BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS),
+                                 BITS(ac, TEV_AC_C_SHIFT, TEV_AC_ARG_BITS), BITS(ac, TEV_AC_D_SHIFT, TEV_AC_ARG_BITS) };
+        for (k = 0; k < 4u; k++) {
+            if (ca[k] <= TEV_CC_C2_A) read |= held & 1u << ((ca[k] >> 1) + (ca[k] & 1u ? 4u : 0u));
+            if (aa[k] <= TEV_AC_C2) read |= held & 16u << aa[k];
+        }
+        held &= ~(1u << BITS(cc, TEV_CC_DEST_SHIFT, 2) | 16u << BITS(ac, TEV_AC_DEST_SHIFT, 2));
+    }
+    return read;
+}
+
+/* The program without the values of its colours, for counting. */
+u64 g_tev_shape;
+
+static u64 tev_state_hash_full(const BPState *bp)
 {
     /* FNV-1a: cheap, and good enough for a cache key whose collisions would
      * merely produce a recompile rather than a wrong program -- because the
@@ -1361,24 +1588,14 @@ u64 tev_state_hash(const BPState *bp)
 
     MIX(stages);
     MIX(g_tev_intensity_maps);
+    MIX(g_tev_proj_coords);
     MIX(g_tev_show_mode);
+    MIX(g_tev_carry);
     {   unsigned k9;
         MIX(tev_writes_const_alpha(bp, &k9) ? 0x100u | k9 : 0u);
     }
     MIX(bp->genmode.num_texgens);
     MIX(bp->genmode.num_colorchans);
-
-    /* The register colours are baked into the program as literals, so they
-     * are part of its identity. */
-    {
-        unsigned r5, c5;
-        union { float f; u32 u; } cv5;
-        for (r5 = 0; r5 < 4; r5++)
-            for (c5 = 0; c5 < 4; c5++) {
-                cv5.f = bp->tev_reg[r5][c5];
-                MIX(cv5.u);
-            }
-    }
 
     for (i = 0; i < stages && i < BP_MAX_TEV_STAGES; i++) {
         MIX(bp->tev[i].color_env);
@@ -1398,18 +1615,8 @@ u64 tev_state_hash(const BPState *bp)
         MIX(bp->tev[i].konst_alpha);
     }
 
-    /* The konst colours themselves, and the swap tables, are literals and
-     * swizzles baked into the code. Only mixed in when the group is on, so
-     * stepping it off from the pad reproduces the previous cache behaviour
-     * exactly rather than merely the previous pictures. */
     if (g_gx_state_mask & GX_STATE_KONST) {
-        unsigned r6, c6, t6;
-        union { float f; u32 u; } cv6;
-        for (r6 = 0; r6 < 4; r6++)
-            for (c6 = 0; c6 < 4; c6++) {
-                cv6.f = bp->tev_konst[r6][c6];
-                MIX(cv6.u);
-            }
+        unsigned c6, t6;
         for (t6 = 0; t6 < 4; t6++)
             for (c6 = 0; c6 < 4; c6++)
                 MIX(bp->tev_swap[t6][c6]);
@@ -1459,16 +1666,89 @@ u64 tev_state_hash(const BPState *bp)
         }
     }
 
-    /* Alpha test is compiled into the program (a KIL), so it belongs to the
-     * key. Depth and blend state do not -- they are pipeline configuration the
-     * same program runs under, and including them would multiply the cache for
-     * no benefit. */
-    MIX(bp->alpha_test.comp0);
-    MIX(bp->alpha_test.comp1);
-    MIX(bp->alpha_test.logic);
-    MIX(bp->alpha_test.ref0);
-    MIX(bp->alpha_test.ref1);
+    /* Alpha test, depth and blending are state the same program runs under, so
+     * none of them is mixed in. */
+
+    g_tev_shape = h;
+
+    /* The colours are literals in the program, so those it reads are part of
+     * what it is. */
+    {
+        const unsigned read = tev_colors_read(bp, stages) & (g_tev_carry ? ~0x22u : ~0u);
+        union { float f; u32 u; } cv;
+        unsigned r, c;
+        for (r = 0; r < 4; r++) {
+            if (read >> r & 1u) for (c = 0; c < 3; c++) { cv.f = bp->tev_reg[r][c]; MIX(cv.u); }
+            if (read >> (4u + r) & 1u) { cv.f = bp->tev_reg[r][3]; MIX(cv.u); }
+        }
+        if (g_gx_state_mask & GX_STATE_KONST)
+            for (i = 0; i < stages && i < BP_MAX_TEV_STAGES; i++) {
+                float k[4];
+                konst_value(bp, bp->tev[i].konst_color, 0, k);
+                for (c = 0; c < 3; c++) { cv.f = k[c]; MIX(cv.u); }
+                konst_value(bp, bp->tev[i].konst_alpha, 1, k);
+                cv.f = k[3]; MIX(cv.u);
+            }
+        else {  /* then c2 stands in for them */
+            for (c = 0; c < 4; c++) { cv.f = bp->tev_reg[3][c]; MIX(cv.u); }
+        }
+    }
 
     #undef MIX
     return h;
+}
+
+/* The same, remembered for the registers it comes from. A material comes back with every picture, and working the key out
+ * takes a PS3 a thousand cycles. An entry is two sums over the registers and the answer, 32 bytes: the registers
+ * themselves would be four lines of the cache to fetch each time, which costs what the memory saves. Either sum tells
+ * any change of one register for certain, and the key is itself a sum of 64 bits. Registers the program does not read
+ * may differ and are then only looked at once more. */
+u64 tev_state_hash(const BPState *bp)
+{
+    #define TEV_KNOWN 1024u
+    static struct { u64 h, l, key, shape; } s_known[TEV_KNOWN] __attribute__((aligned(128)));
+    const unsigned stages = bp_tev_stage_count(bp);
+    const u32 *const raw = bp->raw;
+    const u64 *const env = (const u64 *)&raw[BP_TEV_COLOR_ENV], *const ref = (const u64 *)&raw[BP_TEV_REF],
+              *const sel = (const u64 *)&raw[BP_TEV_KSEL], *const reg = (const u64 *)bp->tev_last;
+    u64 h = 0, l = 0x9E3779B97F4A7C15ull, head;
+    unsigned k9 = 0, i;
+    typeof(&s_known[0]) e;
+
+    if (stages > BP_MAX_TEV_STAGES)
+        return tev_state_hash_full(bp);
+    #define MIX(x) do { const u64 v = (x); h += v; h ^= h >> 23; h += h << 9; l = (l << 29 | l >> 35) ^ v; l += l << 6; } while (0)
+    head = (u64)(stages | bp->genmode.num_texgens << 8 | bp->genmode.num_colorchans << 16 | bp->genmode.num_indstages << 28 |
+                 (tev_writes_const_alpha(bp, &k9) ? 1u << 24 : 0u)) << 32 | (u32)g_tev_proj_coords;
+    MIX(head);
+    MIX((u64)g_tev_intensity_maps << 32 | (u32)g_gx_state_mask);
+    MIX((u64)(raw[BP_FOGPARAM3] >> 21 & 7u) << 56 | (u64)(g_tev_carry != 0) << 48 | (u64)((u32)g_tev_show_mode & 0xFFFFu) << 32 |
+        (raw[BP_FOGCOLOR] & 0xFFFFFFu) | (head >> 56 & 1u ? k9 << 24 : 0u));
+    MIX((u64)((raw[0x80] & 15u) | (raw[0x81] & 15u) << 4 | (raw[0x82] & 15u) << 8 | (raw[0x83] & 15u) << 12) << 32 |
+        ((raw[0xA0] & 15u) | (raw[0xA1] & 15u) << 4 | (raw[0xA2] & 15u) << 8 | (raw[0xA3] & 15u) << 12));
+    /* registers in pairs: the constants the stages choose, the colours, the stages', the maps and coordinates they take */
+    MIX(sel[0]); MIX(sel[1]); MIX(sel[2]); MIX(sel[3]);
+    MIX(reg[0]); MIX(g_tev_carry ? 0u : reg[1]); MIX(reg[2]); MIX(reg[3]);
+    MIX(reg[4]); MIX(reg[5]); MIX(reg[6]); MIX(reg[7]);
+    for (i = 0; i < stages; i++) MIX(env[i]);
+    for (i = 0; i < (stages + 3u) >> 2; i++) MIX(ref[i]);
+    if (bp->genmode.num_indstages) {
+        /* matrices, scales, what each stage does with them, and the textures' sizes */
+        const u64 *const ind = (const u64 *)&raw[BP_IND_MTX], *const cmd = (const u64 *)&raw[BP_IND_CMD],
+                  *const ss = (const u64 *)&raw[0x24], *const s0 = (const u64 *)&raw[BP_TX_SETIMAGE0],
+                  *const s4 = (const u64 *)&raw[BP_TX_SETIMAGE0_4];
+        for (i = 0; i < 5; i++) MIX(ind[i]);
+        for (i = 0; i < (stages + 1u) >> 1; i++) MIX(cmd[i]);
+        MIX(ss[0]); MIX(ss[1]);
+        MIX(s0[0]); MIX(s0[1]); MIX(s4[0]); MIX(s4[1]);
+    }
+    #undef MIX
+    e = &s_known[(h ^ h >> 11 ^ h >> 32) & (TEV_KNOWN - 1u)];
+    if (e->h == h && e->l == l) {
+        g_tev_shape = e->shape;
+        return e->key;
+    }
+    e->h = h; e->l = l;
+    e->key = tev_state_hash_full(bp); e->shape = g_tev_shape;
+    return e->key;
 }

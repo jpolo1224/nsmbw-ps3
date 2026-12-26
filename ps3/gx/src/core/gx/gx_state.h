@@ -67,7 +67,7 @@
 #define XF_POSTMTXINFO      0x1050u   /* + 0..7                              */
 
 typedef struct {
-    u32 mem[XF_MEM_SIZE];
+    u32 mem[XF_MEM_SIZE] __attribute__((aligned(16)));
 
     /* Decoded because a renderer reads them for every draw. The viewport in
      * particular is scale/offset rather than a rectangle, and converting it at
@@ -149,7 +149,7 @@ void gx_state_reset(GXState *g);
 
 /* One parsed command each, in stream order (the runtime's GPU thread). */
 void gx_state_load_cp(GXState *g, u8 reg, u32 value);
-void gx_state_load_xf(GXState *g, u16 addr, const u32 *values, unsigned count);
+void gx_state_load_xf(GXState *g, u16 addr, const void *values, unsigned count);   /* words as the game wrote them, wherever they lie */
 void gx_state_load_bp(GXState *g, u8 reg, u32 value);
 void gx_state_load_index(GXState *g, u8 which, u16 index, u16 xf_addr, u8 count);
 void gx_state_draw_run(GXState *g, unsigned vat, u32 cmd_addr, u32 cmd_bytes,
@@ -157,6 +157,7 @@ void gx_state_draw_run(GXState *g, unsigned vat, u32 cmd_addr, u32 cmd_bytes,
 void gx_state_draw(GXState *g, GXPrimitive prim, unsigned vat,
                    u16 vertex_count, u32 data_addr, u32 vertex_size);
 
-GXState *gx_state(void);
+extern GXState g_gx_state;
+static inline GXState *gx_state(void) { return &g_gx_state; }   /* no call: it is asked for with every command */
 
 #endif /* DOLPHIN_CORE_GX_GX_STATE_H */

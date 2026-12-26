@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <malloc.h>
+#include <unistd.h>
 #include <sys/spu.h>
 #include <sys/thread.h>
 #include <rsx/rsx.h>
@@ -29,7 +30,6 @@ const char *mkw_app_dir(void);
 
 #define SPU_ARENA_BYTES (8u * 1024u * 1024u)
 #define RING_BYTES      (SPU_OFF_SLOTS + SPU_VTX_RING * sizeof(SpuVtxJobSlot))
-#define SPIN_LIMIT      20000000u
 
 static u8   *s_ring;              /* raw, 128-aligned; see shared header */
 /* Last observed SPU consumer position. Advisory only: re-read on a near-miss.
@@ -84,6 +84,8 @@ static u32 spu_done_min(void)
 
 /* Wake every consumer that went to sleep. After a HEAD store: the sync is what
  * keeps "HEAD written, then the number read" in that order (see vtx_spu.c). */
+static u32 s_wake_at;          /* the job at which they were woken last */
+u64 g_spu_signals;             /* system calls made to wake them, for the log */
 static void spu_wake(void)
 {
     u32 i;
@@ -92,6 +94,7 @@ static void spu_wake(void)
         u32 n = *(volatile u32 *)(s_ring + SPU_OFF_SLEEP + i * SPU_LINE);
         if (n != s_woken[i]) {
             s_woken[i] = n;
+            g_spu_signals++;
             sysSpuThreadWriteSignal(s_thread[i], 0, 1);
         }
     }
@@ -226,8 +229,10 @@ static int arena_retire_oldest(int wait)
     return 1;
 }
 
+static void jr_edge(void);
 void spu_vtx_frame_mark(u32 serial)
 {
+    jr_edge();
     while (arena_retire_oldest(0))
         ;
     if (s_mark_head - s_mark_tail == ARENA_MARKS && !arena_retire_oldest(1)) {
@@ -261,32 +266,46 @@ static u8 *arena_alloc(u32 bytes, u32 *io_off_out)
     return s_arena + phys;
 }
 
+/* What this picture has taken of the passing room so far. */
+u32 spu_vtx_passing(void)
+{
+    return s_mark_head ? (u32)(s_vhead - s_marks[(s_mark_head - 1u) % ARENA_MARKS].pos) : (u32)s_vhead;
+}
+
 /* Room for converted shapes that stay as they are from picture to picture
- * (gx_render.c: RunKept). Handed out from the start on; given back all at once. */
+ * (gx_render.c: RunKept). Given back all at once; the RSX may still read what was given back, so what was free
+ * already is handed out first, and only with `again` the room before it. */
 static u8 *s_keep;
 static u32 s_keep_off, s_keep_bytes;
 u32 g_keep_used;
 static void keep_init(void)
 {
     u32 mb;
-    for (mb = 8; mb >= 2 && !s_keep; mb /= 2) {
+    for (mb = 24; mb >= 2 && !s_keep; mb /= 2) {   /* a level of this game is 100,000 corners and more to a picture */
         s_keep = (u8 *)memalign(1024 * 1024, mb << 20);
         if (s_keep && gcmMapMainMemory(s_keep, mb << 20, &s_keep_off) != 0) { free(s_keep); s_keep = NULL; }
         if (s_keep) s_keep_bytes = mb << 20;
     }
     LOG_INFO(LOG_CORE, "spu_vtx: %u MB for shapes that do not change", (unsigned)(s_keep_bytes >> 20));
 }
-u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off_out)
+static u32 s_keep_at, s_keep_end, s_keep_again;     /* the next free byte, where the free room ends, and what lies free before it */
+u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off_out, int again)
 {
     u8 *p;
     bytes = (bytes + 127u) & ~127u;
-    if (!s_keep || g_keep_used + bytes > s_keep_bytes) return NULL;
-    p = s_keep + g_keep_used;
-    *io_off_out = s_keep_off + g_keep_used;
+    if (!s_keep) return NULL;
+    if (!s_keep_end) s_keep_end = s_keep_bytes;
+    if (s_keep_at + bytes > s_keep_end) {
+        if (!again || bytes > s_keep_again) return NULL;
+        s_keep_at = 0; s_keep_end = s_keep_again; s_keep_again = 0;
+    }
+    p = s_keep + s_keep_at;
+    *io_off_out = s_keep_off + s_keep_at;
+    s_keep_at += bytes;
     g_keep_used += bytes;
     return p;
 }
-void spu_vtx_keep_reset(void) { g_keep_used = 0; }
+void spu_vtx_keep_reset(void) { g_keep_used = 0; s_keep_again = s_keep_at; s_keep_end = s_keep_bytes; }
 
 void spu_vtx_init(void)
 {
@@ -383,12 +402,18 @@ void spu_vtx_init(void)
 
     /* Wait (bounded) for the SPU to prove it reached main() and can DMA. */
     {
-        u32 spins = 0, i;
+        /* In real time: the first start of a new build may have to wait for
+         * other work, and a count of loops gave up on them for the whole
+         * session. Asleep between looks, so that whatever they wait for runs. */
+        u32 i;
+        u64 begun, now;
+        do __asm__ volatile("mftb %0" : "=r"(begun)); while (!(begun & 0xFFFFFFFFu));
         for (i = 0; i < s_nspu; i++) {
-            spins = 0;
             while (*(volatile u32 *)(s_ring + SPU_OFF_HB + i * SPU_LINE)
                    != 0xC0DE0001u) {
-                if (++spins > SPIN_LIMIT) {
+                usleep(500);
+                do __asm__ volatile("mftb %0" : "=r"(now)); while (!(now & 0xFFFFFFFFu));
+                if (now - begun > 79800000ull * 20u) {
                     LOG_WARN(LOG_CORE,
                              "spu_vtx: consumer %u NO HEARTBEAT -- path off", i);
                     return;
@@ -547,6 +572,70 @@ uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen)
     return (uint64_t)(uintptr_t)d;
 }
 
+/* One picture's jobs as they are, for tools/spu_time.cpp (debug/jobs.txt, gx_front.cpp): the jobs themselves, then every
+ * 4 KB of memory they read. From one frame mark to the next. */
+int g_job_record;
+static u8 *s_jr_page; static SpuVtxJob *s_jr_job; static u32 s_jr_n;
+#define JR_MOST 6144u
+static void jr_mark(u32 a, u32 n)
+{
+    u32 p;
+    if (n) for (p = a >> 12; p <= (a + n - 1u) >> 12; p++) s_jr_page[p >> 3] |= (u8)(1u << (p & 7u));
+}
+static void jr_job(const SpuVtxJob *j)
+{
+    const u32 run = j->flags & SPU_JOB_RUN, bytes = run ? j->stream_bytes : (u32)j->vert_count * j->vert_size;
+    const u8 *sb = (const u8 *)(uintptr_t)j->stream_ea;
+    u32 a, off = 0;
+    if (s_jr_n >= JR_MOST) return;
+    s_jr_job[s_jr_n++] = *j;
+    jr_mark((u32)j->stream_ea, bytes + 128u);
+    for (a = 0; a < j->nattrs && j->attr[a].kind != SVA_END; a++) {
+        const SpuVtxAttr *t = &j->attr[a];
+        const u32 at = off;
+        u32 pos = 0, left = run ? j->prims : 1u;
+        if (t->kind == SVA_PNMTXIDX || t->kind == SVA_TEXMTXIDX) { off += 1u; continue; }
+        if (t->mode == SVM_DIRECT) {
+            if (t->kind == SVA_COL0 || t->kind == SVA_COL1) off += t->fmt == SVC_RGB565 || t->fmt == SVC_RGBA4 ? 2u : t->fmt == SVC_RGB8 || t->fmt == SVC_RGBA6 ? 3u : 4u;
+            else off += (u32)t->count * (t->fmt <= SVF_S8 ? 1u : t->fmt <= SVF_S16 ? 2u : 4u);
+            continue;
+        }
+        off += t->mode == SVM_IDX8 ? 1u : 2u;
+        while (left--) {
+            u32 n = j->vert_count, v; const u8 *p = sb;
+            if (run) {
+                while (pos < bytes && !sb[pos]) pos++;
+                if (pos + 3u > bytes) break;
+                n = (u32)sb[pos + 1] << 8 | sb[pos + 2]; p = sb + pos + 3; pos += 3u + n * j->vert_size;
+            }
+            for (v = 0; v < n; v++) {
+                const u8 *q = p + v * j->vert_size + at;
+                const u32 x = t->mode == SVM_IDX8 ? q[0] : (u32)q[0] << 8 | q[1];
+                jr_mark((u32)t->array_ea + x * t->stride, t->stride);
+            }
+        }
+    }
+}
+static void jr_edge(void)
+{
+    if (g_job_record == 1) {
+        s_jr_page = (u8 *)calloc(1, 1u << 17); s_jr_job = (SpuVtxJob *)malloc(JR_MOST * sizeof(SpuVtxJob)); s_jr_n = 0;
+        g_job_record = s_jr_page && s_jr_job ? 2 : 0;
+        if (g_job_record) return;
+    } else if (g_job_record == 2) {
+        FILE *f = fopen("/dev_hdd0/game/NSMBPS301/USRDIR/debug/jobs.bin", "wb");
+        u32 p, n = 0;
+        g_job_record = 0;
+        if (f) {
+            fwrite(&s_jr_n, 4, 1, f); fwrite(s_jr_job, sizeof(SpuVtxJob), s_jr_n, f);
+            for (p = 0; p < 1u << 20; p++) if (s_jr_page[p >> 3] >> (p & 7u) & 1u) { const u32 a = p << 12; fwrite(&a, 4, 1, f); fwrite((const void *)(uintptr_t)a, 4096, 1, f); n++; }
+            fclose(f);
+        }
+        LOG_INFO(LOG_CORE, "JOBS %u jobs, %u pages", (unsigned)s_jr_n, (unsigned)n);
+    } else return;
+    free(s_jr_page); free(s_jr_job); s_jr_page = NULL; s_jr_job = NULL;
+}
+
 int spu_vtx_submit(const SpuVtxJob *job)
 {
     u32 h, spins = 0;
@@ -589,10 +678,14 @@ int spu_vtx_submit(const SpuVtxJob *job)
      * store after it needs ordering against it, and the SPU's view of HEAD is
      * already ordered by the barrier above. It is gone. */
     __asm__ volatile("lwsync" ::: "memory");
+    if (g_job_record == 2) jr_job(job);
     *ring_word(SPU_OFF_HEAD) = h + 1;
-    /* Every eighth job, not every one: a wake is a system call. Whoever needs
-     * the results waits in spu_vtx_join, which wakes them all. */
-    if ((h & 7u) == 7u) {
+    /* Every 24th job, not every one: a wake is a system call for each SPU that
+     * sleeps, and they are through with eight jobs before the next eight are
+     * here. The ring holds 64. Whoever needs the results waits in
+     * spu_vtx_join, which wakes them all. */
+    if (h - s_wake_at >= 24u) {
+        s_wake_at = h;
         extern void rsx_ring_release(void);
         spu_wake();
         rsx_ring_release();

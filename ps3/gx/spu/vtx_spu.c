@@ -10,8 +10,8 @@
  * spu_vtx_shared.h): whole-line DMAs are MFC-legal at any size and the two
  * processors never contend for a line.
  *
- * LS budget (256KB total): 64K stream + 64K window + 44K output + ~10K code
- * and statics, leaving ~70K of stack. */
+ * LS budget (256KB total): 62K stream + 64K window + 32K pieces of far arrays
+ * + 16K output + 16K indices + ~40K other tables and code; the rest is stack. */
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
 #include <sys/spu_thread.h>
@@ -21,13 +21,17 @@
 #define TAG_IN   0
 #define TAG_OUT  1
 #define TAG_DONE 2
+#define TAG_NEXT 3
+
+/* Corners at a time: the PPU cuts runs at 256 (RUN_CHUNK_VERTS), so nearly every job is one. */
+#define CHUNK 256u
 
 static uint8_t  line_in[SPU_LINE]   __attribute__((aligned(128)));
 static uint8_t  line_out[SPU_LINE]  __attribute__((aligned(128)));
-static SpuVtxJobSlot jobslot        __attribute__((aligned(128)));
-static uint8_t  stream_buf[64*1024] __attribute__((aligned(128)));
+static SpuVtxJobSlot jobslot[2]     __attribute__((aligned(128)));   /* the job at work, and the one after it */
+static uint8_t  stream_buf[62*1024] __attribute__((aligned(128)));
 static uint8_t  window_buf[SPU_VTX_MAX_WINDOW] __attribute__((aligned(128)));
-static float    out_buf[SPU_VTX_MAX_VERTS * SPU_RV_FLOATS] __attribute__((aligned(128)));
+static float    out_buf[(CHUNK + 4) * SPU_RV_FLOATS] __attribute__((aligned(128)));
 static uint32_t skin_buf[SPU_SKIN_U32S] __attribute__((aligned(128)));
 
 static uint64_t g_ring;
@@ -56,37 +60,39 @@ static inline uint32_t dec_since(uint32_t t0) { return (t0 - dec_now()) & 0xFFFF
 /* A transfer the MFC does not take stops all SPUs of the group for good, so
  * none is sent: it is left out, counted, and the first one goes to the log. */
 static uint32_t st_bad, st_bad_first[4], st_gather_all, st_gather_odd;
-static int dma_legal(const void *ls, uint64_t ea, uint32_t size, uint32_t put)
+static __attribute__((noinline)) void dma_bad(const void *ls, uint64_t ea, uint32_t size, uint32_t put)
 {
-    if ((((uint32_t)(uintptr_t)ls | (uint32_t)ea | size) & 15u) == 0 &&
-        (ea >> 32) == 0 && (uint32_t)ea >= 0x10000u && (uint32_t)ea + size > (uint32_t)ea &&
-        (uint32_t)(uintptr_t)ls + size <= 0x40000u)
-        return 1;
     if (!st_bad++) {
         st_bad_first[0] = put; st_bad_first[1] = (uint32_t)(uintptr_t)ls;
         st_bad_first[2] = (uint32_t)ea; st_bad_first[3] = size;
     }
-    return 0;
 }
-static void dma_get(void *ls, uint64_t ea, uint32_t size, int tag)
+static inline int dma_legal(const void *ls, uint64_t ea, uint32_t size)
+{
+    const uint32_t l = (uint32_t)(uintptr_t)ls, e = (uint32_t)ea;
+    return !(((l | e | size) & 15u) | (uint32_t)(ea >> 32) | (e < 0x10000u) | (e + size < e) | (l + size > 0x40000u));
+}
+static __attribute__((noinline)) void dma_pieces(void *ls, uint64_t ea, uint32_t size, int tag, int put)
 {
     uint8_t *p = (uint8_t *)ls;
-    if (size && !dma_legal(ls, ea, size, 0)) return;
+    if (!size) return;
+    if (!dma_legal(ls, ea, size)) { dma_bad(ls, ea, size, (uint32_t)put); return; }
     while (size) {
         uint32_t n = size > 16384u ? 16384u : size;
-        mfc_get(p, ea, n, tag, 0, 0);
+        if (put) mfc_put(p, ea, n, tag, 0, 0); else mfc_get(p, ea, n, tag, 0, 0);
         p += n; ea += n; size -= n;
     }
 }
-static void dma_put(void *ls, uint64_t ea, uint32_t size, int tag)
+/* Nearly every transfer is legal and goes over in one piece. */
+static inline void dma_get(void *ls, uint64_t ea, uint32_t size, int tag)
 {
-    uint8_t *p = (uint8_t *)ls;
-    if (size && !dma_legal(ls, ea, size, 1)) return;
-    while (size) {
-        uint32_t n = size > 16384u ? 16384u : size;
-        mfc_put(p, ea, n, tag, 0, 0);
-        p += n; ea += n; size -= n;
-    }
+    if (__builtin_expect(size - 1u < 16384u && dma_legal(ls, ea, size), 1)) mfc_get(ls, ea, size, tag, 0, 0);
+    else dma_pieces(ls, ea, size, tag, 0);
+}
+static inline void dma_put(void *ls, uint64_t ea, uint32_t size, int tag)
+{
+    if (__builtin_expect(size - 1u < 16384u && dma_legal(ls, ea, size), 1)) mfc_put(ls, ea, size, tag, 0, 0);
+    else dma_pieces(ls, ea, size, tag, 1);
 }
 static void dma_wait(int tag)
 {
@@ -194,14 +200,8 @@ static void publish_stats(void)
  * on. The packed struct states the unaligned access and lets the compiler
  * pick its own sequence. */
 struct un16 { uint16_t v; } __attribute__((packed));
-struct un32 { uint32_t v; } __attribute__((packed));
 static inline uint16_t rd16(const uint8_t *p)
 { return ((const struct un16 *)p)->v; }
-static inline uint32_t rd32(const uint8_t *p)
-{ return ((const struct un32 *)p)->v; }
-static inline float rdf32(const uint8_t *p)
-{ union { uint32_t u; float f; } v; v.u = rd32(p); return v.f; }
-
 /* Every scale is an exact power of two, so the table is bit-identical to the
  * division it replaces -- and the division ran once per COMPONENT per vertex
  * on a processor with no divide instruction. */
@@ -220,17 +220,6 @@ static float frac_scale(unsigned frac)
     return k[frac & 31u];
 }
 
-static float dequant(const uint8_t *p, unsigned fmt, unsigned frac, unsigned i)
-{
-    float scale = frac_scale(frac);
-    switch (fmt) {
-    case SVF_U8:  return (float)p[i] * scale;
-    case SVF_S8:  return (float)(int8_t)p[i] * scale;
-    case SVF_U16: return (float)rd16(p + i*2) * scale;
-    case SVF_S16: return (float)(int16_t)rd16(p + i*2) * scale;
-    default:      return rdf32(p + i*4);
-    }
-}
 static unsigned fmt_bytes(unsigned fmt)
 { return fmt <= SVF_S8 ? 1u : fmt <= SVF_S16 ? 2u : 4u; }
 
@@ -263,345 +252,272 @@ static unsigned col_bytes(unsigned fmt)
     }
 }
 
-static uint32_t window_off[SPU_VTX_MAX_ATTRS];
 
-/* Same bone multiply the PPU decode loop does, so a multi-bone strip matches
- * that path byte for byte in intent: position is the 3x4 at xf.mem[idx*4],
- * normal is the 3x3 at xf.mem[0x400 + 3*(idx&31)]. Guest floats are already
- * host-endian in the snapshot. */
-static float skin_f(unsigned i)
-{
-    union { uint32_t u; float f; } c;
-    c.u = skin_buf[i];
-    return c.f;
-}
-static void skin_vertex(float *ov, unsigned idx, int have_nrm)
-{
-    unsigned b = (idx & 0x3Fu) * 4u;
-    float px = ov[0], py = ov[1], pz = ov[2];
-    float m0 = skin_f(b+0),  m1 = skin_f(b+1),  m2 = skin_f(b+2),  m3 = skin_f(b+3);
-    float m4 = skin_f(b+4),  m5 = skin_f(b+5),  m6 = skin_f(b+6),  m7 = skin_f(b+7);
-    float m8 = skin_f(b+8),  m9 = skin_f(b+9),  m10= skin_f(b+10), m11= skin_f(b+11);
-    ov[0] = m0*px + m1*py + m2*pz + m3;
-    ov[1] = m4*px + m5*py + m6*pz + m7;
-    ov[2] = m8*px + m9*py + m10*pz + m11;
-    if (have_nrm) {
-        unsigned n = 0x400u + 3u * (idx & 31u);
-        float nx = ov[4], ny = ov[5], nz = ov[6];
-        float n0 = skin_f(n+0), n1 = skin_f(n+1), n2 = skin_f(n+2);
-        float n3 = skin_f(n+3), n4 = skin_f(n+4), n5 = skin_f(n+5);
-        float n6 = skin_f(n+6), n7 = skin_f(n+7), n8 = skin_f(n+8);
-        ov[4] = n0*nx + n1*ny + n2*nz;
-        ov[5] = n3*nx + n4*ny + n5*nz;
-        ov[6] = n6*nx + n7*ny + n8*nz;
-    }
-}
-
-/* Byte offset of attribute `a`'s field within a vertex. The recipe lists the
- * attributes in stream order, so this is the running size of everything before
- * it -- the same walk the decode loop does, hoisted so the scan can address
- * each index directly. */
-static uint32_t attr_pos(const SpuVtxJob *j, unsigned want)
-{
-    uint32_t off = 0;
-    unsigned a;
-    for (a = 0; a < j->nattrs && a < want; a++) {
-        const SpuVtxAttr *at = &j->attr[a];
-        if (at->kind == SVA_PNMTXIDX || at->kind == SVA_TEXMTXIDX) { off += 1; continue; }
-        if (at->mode != SVM_DIRECT) { off += (at->mode == SVM_IDX8) ? 1u : 2u; continue; }
-        /* Exactly the advances the decode loop below makes: colours are the
-         * only kind measured with col_bytes; position, normal and every
-         * texture coordinate use count x fmt_bytes. Getting this wrong reads
-         * the indices from the wrong byte and silently corrupts geometry. */
-        switch (at->kind) {
-        case SVA_COL0: case SVA_COL1:
-            off += col_bytes(at->fmt); break;
-        default:
-            off += (uint32_t)at->count * fmt_bytes(at->fmt); break;
-        }
-    }
-    return off;
-}
-
-static uint16_t local_base[SPU_VTX_MAX_ATTRS];
-static uint8_t  gather[SPU_VTX_MAX_ATTRS];
 /* Staging for the one-element fallback above; 128-aligned for the MFC. */
-static uint8_t  elem_buf[512] __attribute__((aligned(128)));    /* an element (255 bytes at most) in whole lines */
+/* What a shape needs of an array can lie too far apart for the window: then the
+ * array is read in pieces of up to 384 bytes, and the last 64 pieces are kept.
+ * One element at a time was one transfer for each corner's position, normal and
+ * so on, and a strip's neighbours are neighbours in the arrays too. */
+#define PIECES      64u
+#define PIECE_BYTES 512u
+static uint8_t  piece_buf[PIECES][PIECE_BYTES] __attribute__((aligned(128)));
+static uint32_t piece_tag[PIECES] __attribute__((aligned(16)));                  /* attribute and piece, 0: nothing */
+static uint16_t piece_skew[PIECES];
+static const uint8_t piece_none[32] __attribute__((aligned(16)));
 
-/* A job's primitives in stream order: one headerless primitive for a plain
- * job, `prims` commands for a run. NOP padding between commands is skipped. */
-typedef struct {
-    const uint8_t *vp;
-    uint32_t n;
-    uint8_t  op;
-} PrimSpan;
-
-typedef struct {
-    const SpuVtxJob *j;
-    const uint8_t   *sb;
-    uint32_t         pos;
-    unsigned         left;
-} PrimWalk;
-
-static void prim_walk_init(PrimWalk *w, const SpuVtxJob *j, const uint8_t *sb)
-{
-    w->j = j; w->sb = sb; w->pos = 0;
-    w->left = (j->flags & SPU_JOB_RUN) ? j->prims : 1u;
-}
-
-static int prim_next(PrimWalk *w, PrimSpan *ps)
-{
-    const SpuVtxJob *j = w->j;
-    if (!w->left)
-        return 0;
-    w->left--;
-    if (!(j->flags & SPU_JOB_RUN)) {
-        ps->vp = w->sb; ps->n = j->vert_count; ps->op = 0;
-        return 1;
-    }
-    while (w->pos < j->stream_bytes && w->sb[w->pos] == 0)
-        w->pos++;
-    if (w->pos + 3u > j->stream_bytes)
-        return 0;
-    ps->op = w->sb[w->pos];
-    ps->n  = rd16(w->sb + w->pos + 1);
-    ps->vp = w->sb + w->pos + 3;
-    w->pos += 3u + ps->n * j->vert_size;
-    if (w->pos > j->stream_bytes)
-        return 0;
-    return 1;
-}
-
-/* The triangle list a primitive becomes, numbered from `first`. Must match
- * batch_indices (gx_render.c) and batch_index_count exactly: the PPU sizes
- * the draw from the latter before this runs. */
-static uint16_t idx_buf[SPU_RUN_MAX_IDX] __attribute__((aligned(128)));
-
-static uint32_t emit_indices(uint8_t op, uint32_t first, uint32_t n, uint32_t at)
-{
-    uint16_t *o = idx_buf + at;
-    uint32_t k, need;
-    switch (op & 0xF8u) {
-    case 0x90: need = n / 3u * 3u; break;
-    case 0x98: case 0xA0: need = n >= 3u ? (n - 2u) * 3u : 0u; break;
-    case 0x80: case 0x88: need = n / 4u * 6u; break;
-    default: return at;
-    }
-    if (at + need > SPU_RUN_MAX_IDX)
-        return at;
-    switch (op & 0xF8u) {
-    case 0x90:
-        for (k = 0; k + 2u < n; k += 3u, o += 3) {
-            o[0] = (uint16_t)(first + k); o[1] = (uint16_t)(first + k + 1u);
-            o[2] = (uint16_t)(first + k + 2u);
-        }
-        break;
-    case 0x98:
-        for (k = 0; k + 2u < n; k++, o += 3) {
-            o[0] = (uint16_t)(first + k + (k & 1u));
-            o[1] = (uint16_t)(first + k + 1u - (k & 1u));
-            o[2] = (uint16_t)(first + k + 2u);
-        }
-        break;
-    case 0xA0:
-        for (k = 1; k + 1u < n; k++, o += 3) {
-            o[0] = (uint16_t)first; o[1] = (uint16_t)(first + k);
-            o[2] = (uint16_t)(first + k + 1u);
-        }
-        break;
-    default:
-        for (k = 0; k + 3u < n; k += 4u, o += 6) {
-            o[0] = (uint16_t)(first + k);      o[1] = (uint16_t)(first + k + 1u);
-            o[2] = (uint16_t)(first + k + 2u); o[3] = (uint16_t)(first + k);
-            o[4] = (uint16_t)(first + k + 2u); o[5] = (uint16_t)(first + k + 3u);
-        }
-        break;
-    }
-    return at + need;
-}
-
-static void decode_vertex(const SpuVtxJob *j, const uint8_t *vp, float *ov, int skinning)
-{
-    const uint8_t *sp = vp;
-    unsigned a, t;
-    unsigned pidx = 0;
-    int have_idx = 0, have_nrm = 0;
-    ov[0]=ov[1]=ov[2]=0.0f;
-    ((uint32_t *)ov)[3] = 0xFFFFFFFFu;              /* RGBA8 white */
-    ov[4]=0.0f; ov[5]=0.0f; ov[6]=1.0f;
-    ((uint32_t *)ov)[7] = 0;
-    for (t=0;t<8;t++) ov[8+t]=0.0f;
-
-    for (a = 0; a < j->nattrs; a++) {
-        const SpuVtxAttr *at = &j->attr[a];
-        const uint8_t *src;
-        if (at->kind == SVA_END) break;
-        if (at->kind == SVA_PNMTXIDX) {
-            if (skinning) { pidx = *sp & 0x3Fu; have_idx = 1; }
-            sp += 1; continue;
-        }
-        if (at->kind == SVA_TEXMTXIDX) {
-            sp += 1; continue;
-        }
-        if (at->mode == SVM_DIRECT) {
-            src = sp;
-        } else {
-            uint32_t idx = (at->mode == SVM_IDX8) ? *sp : rd16(sp);
-            sp += (at->mode == SVM_IDX8) ? 1u : 2u;
-            idx -= local_base[a];
-            if (gather[a]) {
-                /* Window did not fit: fetch this one element. Slow,
-                 * and correct, and it happens on the consumer that
-                 * has time to spare rather than on the PPE. */
-                /* elements lie at any address: whole lines, like the rest */
-                const uint32_t skew = dma_get_window(elem_buf, at->array_ea +
-                        ((uint32_t)local_base[a] + idx) * at->stride,
-                        at->stride, TAG_IN);
-                dma_wait(TAG_IN);
-                src = elem_buf + skew;
-                st_gather++; st_gather_all++; st_gather_odd += (((uint32_t)at->array_ea + ((uint32_t)local_base[a] + idx) * at->stride) & 15u) != 0;
-            } else {
-                src = window_buf + window_off[a] + idx * at->stride;
-            }
-        }
-        switch (at->kind) {
-        case SVA_POS: {
-            unsigned i, n = at->count;
-            for (i = 0; i < n && i < 3u; i++)
-                ov[i] = dequant(src, at->fmt, at->frac, i);
-            if (at->mode == SVM_DIRECT) sp += n * fmt_bytes(at->fmt);
-            break; }
-        case SVA_NRM: {
-            unsigned i, n = at->count;
-            have_nrm = 1;
-            for (i = 0; i < 3u && i < n; i++)
-                ov[4+i] = dequant(src, at->fmt, at->frac, i);
-            if (at->mode == SVM_DIRECT) sp += n * fmt_bytes(at->fmt);
-            break; }
-        case SVA_COL0: {
-            float c[4];
-            unsigned k;
-            uint32_t packed = 0;
-            col_decode(src, at->fmt, c);
-            for (k = 0; k < 4; k++) {
-                float v = c[k] * 255.0f + 0.5f;
-                uint32_t b = v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v;
-                packed = (packed << 8) | b;
-            }
-            ((uint32_t *)ov)[3] = packed;
-            if (at->mode == SVM_DIRECT) sp += col_bytes(at->fmt);
-            break; }
-        case SVA_COL1:
-            if (at->mode == SVM_DIRECT) sp += col_bytes(at->fmt);
-            break;
-        default: {
-            unsigned i, n = at->count;
-            unsigned tn = at->kind - SVA_TEX0;
-            if (tn < 4u)
-                for (i = 0; i < n && i < 2u; i++)
-                    ov[8 + tn*2 + i] = dequant(src, at->fmt, at->frac, i);
-            if (at->mode == SVM_DIRECT) sp += n * fmt_bytes(at->fmt);
-            break; }
-        }
-    }
-    if (have_idx) skin_vertex(ov, pidx, have_nrm);
-}
-
-/* ---------------- vectorised decode ---------------------------------
+/* ---------------- the work, an attribute at a time ------------------
  *
- * The decode above reads byte by byte, switches per component and divides in
- * software (the SPU has no divide): about 3,000 cycles a vertex, which made
- * the SPUs the thing every command-buffer wrap waited on. This one is planned
- * once per job -- each attribute's offset in the vertex, its source (stream
- * or window) and its conversion -- and then each attribute is one unaligned
- * quadword load, a shuffle that places the components in word slots with
- * their sign, and a convert. A vertex is written as four quadword stores.
- *
- * It covers every format the protocol can express; only a job whose index
- * window did not fit (gather[]) still takes the scalar path. */
+ * A corner at a time meant a switch and a few badly guessed branches for each
+ * attribute of each corner: 280 cycles a corner in long shapes, and thousands
+ * in short ones. Now a job goes through in steps, each a short loop without a
+ * branch over up to 256 corners: where every corner's record is (vptr), what
+ * its indices are, where the attribute lies (sptr), and the attribute itself,
+ * converted by one shuffle. Everything goes in groups of eight; the last four
+ * repeat the last corner, and what is written too much is overwritten or never
+ * sent. tools/spu_time.cpp says what a picture costs, and whether two builds
+ * of this program write the same. */
+
 typedef struct {
-    const uint8_t *base;   /* indexed: element 0 of the array as fetched */
     vec_float4 scale;
-    vec_uint4  keep;       /* lanes holding real components */
-    uint16_t soff;         /* the attribute's offset within a vertex */
-    uint16_t stride;
+    uint32_t base;         /* indexed: where element 0 would be */
+    uint16_t soff, stride; /* its place in a corner's record; the array's step */
     uint8_t  kind, mode, fmt, count;
+    uint8_t  far, attr, slot;
 } PlanAttr;
 
 static PlanAttr plan[SPU_VTX_MAX_ATTRS];
 static unsigned plan_n;
+static int      plan_joint;                     /* where the joint's number is, -1: none */
+
+static vec_uint4   vptr[CHUNK / 4u + 4u];
+static vec_uint4   sptr[CHUNK / 4u + 4u];
+static vec_uint4   idx_of[7][CHUNK / 4u + 4u];  /* position, normal, colour, four texture coordinates */
+static vec_uchar16 rec[CHUNK + 8u];             /* 16 bytes of each corner's record, from rec_off on */
+static uint32_t    rec_off;
+static vec_uchar16 far_copy[CHUNK + 4u];
 
 static const vec_uchar16 k_id  = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
-static const vec_uchar16 k_s16 = {0,1,0x80,0x80, 2,3,0x80,0x80, 4,5,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_u16 = {0x80,0x80,0,1, 0x80,0x80,2,3, 0x80,0x80,4,5, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_s8  = {0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 2,0x80,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_u8  = {0x80,0x80,0x80,0, 0x80,0x80,0x80,1, 0x80,0x80,0x80,2, 0x80,0x80,0x80,0x80};
-/* RGB8 -> RGBA8 with alpha 0xFF (0xC0 in a shuffle pattern makes 0xFF). */
-static const vec_uchar16 k_rgb = {0,1,2,0xC0, 0,1,2,0xC0, 0,1,2,0xC0, 0,1,2,0xC0};
-/* Two (s, t) pairs into one quadword. */
-static const vec_uchar16 k_tex2 = {0,1,2,3, 4,5,6,7, 16,17,18,19, 20,21,22,23};
+static const vec_uint4   k_0123 = {0, 1, 2, 3};
+#define Z 0x80
+/* the components at the top of their words, by bytes in one and by how many */
+static const vec_uchar16 k_place[3][4] = {
+    {{Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,Z,Z,Z, 1,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,Z,Z,Z, 1,Z,Z,Z, 2,Z,Z,Z, Z,Z,Z,Z}},
+    {{Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,Z,Z, 2,3,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,Z,Z, 2,3,Z,Z, 4,5,Z,Z, Z,Z,Z,Z}},
+    {{Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,2,3, Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,2,3, 4,5,6,7, Z,Z,Z,Z, Z,Z,Z,Z}, {0,1,2,3, 4,5,6,7, 8,9,10,11, Z,Z,Z,Z}}};
+static const vec_uint4 k_white_w = {0, 0, 0, 0xFFFFFFFFu};
 
 static inline vec_uchar16 ldu(const uint8_t *p)
 {
-    const vec_uchar16 *a = (const vec_uchar16 *)((uintptr_t)p & ~(uintptr_t)15);
-    /* Byte-wise k_id + offset, done as word adds: no byte exceeds 30, so
-     * nothing carries into its neighbour. */
-    const vec_uchar16 pat = (vec_uchar16)spu_add((vec_uint4)k_id,
-                                                 spu_splats(((uint32_t)(uintptr_t)p & 15u) * 0x01010101u));
-    return spu_shuffle(a[0], a[1], pat);
+    const qword q = si_from_uint((uint32_t)(uintptr_t)p);
+    const vec_uchar16 pat = (vec_uchar16)spu_add((vec_uint4)k_id, spu_splats(((uint32_t)(uintptr_t)p & 15u) * 0x01010101u));
+    return spu_shuffle((vec_uchar16)si_lqd(q, 0), (vec_uchar16)si_lqd(q, 16), pat);
 }
 
-static inline vec_float4 comps(const uint8_t *p, const PlanAttr *pa)
+/* The bytes `place` names, counted from each of the eight addresses in P0 and
+ * P1. A place of 0x80 stays a zero and one of 0xC0 an 0xFF: the offset is
+ * below 16. Everything is loaded before anything is stored, so that no corner
+ * waits for the one before it. */
+#define ADDR(P, i) si_rotqbyi((qword)(P), (i) * 4)
+#define OFFS(P, i) (vec_uchar16)spu_add((vec_uint4)place, (vec_uint4)spu_and(spu_shuffle((vec_uchar16)(P), (vec_uchar16)(P), k_byte[i]), 15))
+#define EIGHT(D) D(0, P0, 0) D(1, P0, 1) D(2, P0, 2) D(3, P0, 3) D(4, P1, 0) D(5, P1, 1) D(6, P1, 2) D(7, P1, 3)
+#define LOAD_ONE(k, P, i) const qword a##k = ADDR(P, i); const vec_uchar16 x##k = (vec_uchar16)si_lqd(a##k, 0), y##k = (vec_uchar16)si_lqd(a##k, 16), s##k = OFFS(P, i);
+#define PLACE_ONE(k, P, i) const vec_uchar16 q##k = spu_shuffle(x##k, y##k, s##k);
+static const vec_uchar16 k_byte[4] = {{3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3}, {7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7},
+                                      {11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11}, {15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15}};
+
+enum { AS_IS, SIGNED, UNSIGNED };
+static inline __attribute__((always_inline)) void convert(vec_float4 *restrict o, unsigned eights, vec_uchar16 place, vec_float4 scale,
+                                                          vec_uint4 with, const int how, const int add)
 {
-    const vec_uchar16 q = ldu(p);
-    vec_float4 f;
-    switch (pa->fmt) {
-    case SVF_F32: f = (vec_float4)q; break;
-    case SVF_S16: f = spu_convtf(spu_rlmaska((vec_int4)spu_shuffle(q, q, k_s16), -16), 0); break;
-    case SVF_U16: f = spu_convtf((vec_uint4)spu_shuffle(q, q, k_u16), 0); break;
-    case SVF_S8:  f = spu_convtf(spu_rlmaska((vec_int4)spu_shuffle(q, q, k_s8), -24), 0); break;
-    default:      f = spu_convtf((vec_uint4)spu_shuffle(q, q, k_u8), 0); break;
+    const vec_uint4 *restrict p = sptr;
+    do {
+        const vec_uint4 P0 = p[0], P1 = p[1];
+        EIGHT(LOAD_ONE)
+#define OLD_ONE(k, P, i) const vec_uint4 w##k = add ? (vec_uint4)o[4 * (k)] : with;
+        EIGHT(OLD_ONE)
+        EIGHT(PLACE_ONE)
+#define TURN_ONE(k, P, i) const vec_uint4 f##k = how == AS_IS ? (vec_uint4)q##k : how == SIGNED ? (vec_uint4)spu_convtf((vec_int4)q##k, 0) : (vec_uint4)spu_convtf((vec_uint4)q##k, 0);
+        EIGHT(TURN_ONE)
+#define SCALE_ONE(k, P, i) const vec_uint4 g##k = spu_or(how == AS_IS ? f##k : (vec_uint4)spu_mul((vec_float4)f##k, scale), w##k);
+        EIGHT(SCALE_ONE)
+#define STORE_ONE(k, P, i) o[4 * (k)] = (vec_float4)g##k;
+        EIGHT(STORE_ONE)
+        p += 2; o += 32;
+    } while (--eights);
+}
+static void convert_attr(vec_float4 *o, unsigned eights, const PlanAttr *pa, vec_uint4 with, int shift, int add)
+{
+    unsigned n = pa->count > 3u ? 3u : pa->count;
+    vec_uchar16 place;
+    if (pa->kind >= SVA_TEX0 && n > 2u) n = 2u;
+    place = k_place[pa->fmt == SVF_F32 ? 2 : pa->fmt >= SVF_U16 ? 1 : 0][n];
+    if (shift) place = spu_shuffle(place, place, ((vec_uchar16){8,9,10,11,12,13,14,15, 0,1,2,3,4,5,6,7}));
+    if (pa->fmt == SVF_F32) {
+        if (add) convert(o, eights, place, pa->scale, with, AS_IS, 1); else convert(o, eights, place, pa->scale, with, AS_IS, 0);
+    } else if (pa->fmt == SVF_S16 || pa->fmt == SVF_S8) {
+        if (add) convert(o, eights, place, pa->scale, with, SIGNED, 1); else convert(o, eights, place, pa->scale, with, SIGNED, 0);
+    } else {
+        if (add) convert(o, eights, place, pa->scale, with, UNSIGNED, 1); else convert(o, eights, place, pa->scale, with, UNSIGNED, 0);
     }
-    if (pa->fmt != SVF_F32)
-        f = spu_mul(f, pa->scale);
-    return (vec_float4)spu_and((vec_uint4)f, pa->keep);
 }
 
-static inline uint32_t color_rgba8(const uint8_t *p, unsigned fmt)
+static void fill(vec_float4 *o, unsigned n, vec_float4 v)
 {
-    if (fmt == SVC_RGBA8 || fmt == SVC_RGBX8) {
-        uint32_t v = spu_extract((vec_uint4)ldu(p), 0);
-        return fmt == SVC_RGBX8 ? (v | 0xFFu) : v;
+    unsigned i;
+    for (i = 0; i < n; i += 8u, o += 32) { o[0] = v; o[4] = v; o[8] = v; o[12] = v; o[16] = v; o[20] = v; o[24] = v; o[28] = v; }
+}
+
+/* The colour goes into the position's last word. */
+static void colours(vec_float4 *restrict o, unsigned n, unsigned fmt)
+{
+    static const vec_uchar16 whole = {Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, 0,1,2,3}, solid = {Z,Z,Z,Z, Z,Z,Z,Z, Z,Z,Z,Z, 0,1,2,0xC0};
+    unsigned v;
+    if (fmt == SVC_RGBA8 || fmt == SVC_RGBX8 || fmt == SVC_RGB8) {
+        const vec_uchar16 place = fmt == SVC_RGBA8 ? whole : solid;
+        const vec_uint4 *restrict p = sptr;
+        for (v = 0; v < n; v += 8u, o += 32, p += 2) {
+            const vec_uint4 P0 = p[0], P1 = p[1];
+            EIGHT(LOAD_ONE)
+#define WAS_ONE(k, P, i) const vec_uint4 w##k = (vec_uint4)o[4 * (k)];
+            EIGHT(WAS_ONE)
+            EIGHT(PLACE_ONE)
+#define PUT_ONE(k, P, i) o[4 * (k)] = (vec_float4)spu_sel(w##k, (vec_uint4)q##k, k_white_w);
+            EIGHT(PUT_ONE)
+        }
+        return;
     }
-    if (fmt == SVC_RGB8)
-        return spu_extract((vec_uint4)spu_shuffle(ldu(p), ldu(p), k_rgb), 0);
-    {
+    for (v = 0; v < n; v++) {
         float c[4];
         uint32_t packed = 0;
         unsigned k;
-        col_decode(p, fmt, c);
+        col_decode((const uint8_t *)(uintptr_t)((const uint32_t *)sptr)[v], fmt, c);
         for (k = 0; k < 4; k++) {
-            float v = c[k] * 255.0f + 0.5f;
-            packed = (packed << 8) | (v <= 0.0f ? 0u : v >= 255.0f ? 255u : (uint32_t)v);
+            const float f = c[k] * 255.0f + 0.5f;
+            packed = (packed << 8) | (f <= 0.0f ? 0u : f >= 255.0f ? 255u : (uint32_t)f);
         }
-        return packed;
+        ((uint32_t *)(o + v * 4u))[3] = packed;
     }
 }
 
-/* Skinning matrices, transposed on first use in a job: columns let a vertex
- * be three multiply-adds instead of three dot products. */
+/* 16 bytes of every corner's record from `off` on: an index is then one
+ * shuffle away, and most records are no longer than that. */
+static void load_records(uint32_t off, unsigned n)
+{
+    const vec_uint4 *restrict p = vptr;
+    const vec_uint4 add = spu_splats(off);
+    vec_uchar16 *restrict o = rec;
+    unsigned v;
+    if (rec_off == off) return;
+    rec_off = off;
+    {
+        const vec_uchar16 place = k_id;
+        for (v = 0; v < n; v += 8u, o += 8, p += 2) {
+            const vec_uint4 P0 = spu_add(p[0], add), P1 = spu_add(p[1], add);
+            EIGHT(LOAD_ONE)
+            EIGHT(PLACE_ONE)
+#define KEEP_ONE(k, P, i) o[k] = q##k;
+            EIGHT(KEEP_ONE)
+        }
+    }
+}
+static void read_indices(vec_uint4 *restrict o, uint32_t soff, unsigned mode, unsigned n, vec_uint4 *low, vec_uint4 *high)
+{
+    const vec_uchar16 *restrict r = rec;
+    vec_uint4 mn = *low, mx = *high;
+    vec_uchar16 two, four = {0,1,2,3, 4,5,6,7, 16,17,18,19, 20,21,22,23};
+    unsigned v, b;
+    if (rec_off > soff || soff + 2u > rec_off + 16u) load_records(soff, n);
+    b = soff - rec_off;
+    two = mode == SVM_IDX8 ? (vec_uchar16){Z,Z,Z,b, Z,Z,Z,b + 16u, Z,Z,Z,Z, Z,Z,Z,Z} : (vec_uchar16){Z,Z,b,b + 1u, Z,Z,b + 16u,b + 17u, Z,Z,Z,Z, Z,Z,Z,Z};
+    for (v = 0; v < n; v += 8u, r += 8, o += 2) {
+        const vec_uchar16 r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4], r5 = r[5], r6 = r[6], r7 = r[7];
+        const vec_uchar16 a = spu_shuffle(r0, r1, two), b_ = spu_shuffle(r2, r3, two), c = spu_shuffle(r4, r5, two), d = spu_shuffle(r6, r7, two);
+        const vec_uint4 x = (vec_uint4)spu_shuffle(a, b_, four), z = (vec_uint4)spu_shuffle(c, d, four);
+        const vec_uint4 y = v + 4u < n ? z : x;         /* what is behind the last group is nobody's */
+        const vec_uint4 g = spu_cmpgt(x, y), lo = spu_sel(x, y, g), hi = spu_sel(y, x, g);
+        o[0] = x; o[1] = z;
+        mn = spu_sel(lo, mn, spu_cmpgt(lo, mn));
+        mx = spu_sel(mx, hi, spu_cmpgt(hi, mx));
+    }
+    *low = mn; *high = mx;
+}
+
+/* An array too spread for the window: the pieces the corners need are asked
+ * for together, and each element is copied out before its piece can go. */
+static void far_elements(const SpuVtxJob *j, const PlanAttr *pa, unsigned n)
+{
+    static uint8_t batch_of[PIECES];
+    const SpuVtxAttr *at = &j->attr[pa->attr];
+    const uint32_t *ix = (const uint32_t *)idx_of[pa->slot];
+    uint32_t *from = (uint32_t *)sptr;
+    const uint32_t stride = at->stride, known = j->window_len[pa->attr];
+    const uint32_t sh = stride <= 24u ? 4u : stride <= 48u ? 3u : stride <= 96u ? 2u : stride <= 192u ? 1u : 0u;
+    unsigned v = 0, k, batch = 0;
+    for (k = 0; k < PIECES; k += 16u) *(vec_uchar16 *)(batch_of + k) = spu_splats((unsigned char)0);
+    while (v < n) {
+        unsigned asked = 0;
+        const unsigned first = v;
+        if (++batch == 256u) { batch = 1; for (k = 0; k < PIECES; k += 16u) *(vec_uchar16 *)(batch_of + k) = spu_splats((unsigned char)0); }
+        for (; v < n; v++) {
+            const uint32_t idx = ix[v], piece = idx >> sh, tag = (pa->attr + 1u) << 24 | piece, off = (piece << sh) * stride;
+            const uint32_t set = (piece + pa->attr * 21u) & (PIECES - 1u);
+            if (__builtin_expect(piece_tag[set] != tag, 0)) {
+                uint32_t len = stride << sh;
+                if (off >= known) { from[v] = (uint32_t)(uintptr_t)piece_none; continue; }
+                if (batch_of[set] == batch) break;          /* still needed: these first */
+                if (len > known - off) len = known - off;
+                piece_skew[set] = (uint16_t)dma_get_window(piece_buf[set], at->array_ea + off, len, TAG_IN);
+                piece_tag[set] = tag; asked = 1;
+                st_gather++; st_gather_all++; st_gather_odd += ((uint32_t)(at->array_ea + off) & 15u) != 0;
+            }
+            batch_of[set] = (uint8_t)batch;
+            from[v] = (uint32_t)(uintptr_t)(piece_buf[set] + piece_skew[set]) + (idx - (piece << sh)) * stride;
+        }
+        if (asked) dma_wait(TAG_IN);
+        for (k = first; k < v; k++) far_copy[k] = ldu((const uint8_t *)(uintptr_t)from[k]);
+    }
+    {
+        vec_uint4 P = spu_add(spu_splats((uint32_t)(uintptr_t)far_copy), spu_sl(k_0123, 4));
+        for (k = 0; k < n; k += 4u) { sptr[k / 4u] = P; P = spu_add(P, spu_splats(64u)); }
+    }
+}
+
+/* Where attribute `pa` of every corner lies. */
+static void find_elements(const SpuVtxJob *j, const PlanAttr *pa, unsigned n)
+{
+    vec_uint4 *restrict o = sptr;
+    unsigned v;
+    if (pa->mode == SVM_DIRECT) {
+        const vec_uint4 *restrict p = vptr;
+        const vec_uint4 add = spu_splats((uint32_t)pa->soff);
+        for (v = 0; v < n; v += 16u, p += 4, o += 4) { const vec_uint4 a = p[0], b = p[1], c = p[2], d = p[3]; o[0] = spu_add(a, add); o[1] = spu_add(b, add); o[2] = spu_add(c, add); o[3] = spu_add(d, add); }
+    } else if (pa->far) {
+        far_elements(j, pa, n);
+    } else {
+        const vec_uint4 *restrict p = idx_of[pa->slot];
+        const vec_uint4 base = spu_splats(pa->base);
+        const vec_ushort8 step = (vec_ushort8)spu_splats((uint32_t)pa->stride);
+        for (v = 0; v < n; v += 16u, p += 4, o += 4) {
+            const vec_uint4 a = spu_mulo((vec_ushort8)p[0], step), b = spu_mulo((vec_ushort8)p[1], step), c = spu_mulo((vec_ushort8)p[2], step), d = spu_mulo((vec_ushort8)p[3], step);
+            o[0] = spu_add(a, base); o[1] = spu_add(b, base); o[2] = spu_add(c, base); o[3] = spu_add(d, base);
+        }
+    }
+}
+
+/* Skinning matrices, turned on first use in a job: columns let a corner be
+ * three multiply-adds instead of three dot products. */
 static vec_float4 skin_pos_cols[64][4];
 static vec_float4 skin_nrm_cols[32][3];
-static uint8_t    skin_pos_ok[64], skin_nrm_ok[32];
+static uint8_t    skin_ok[96] __attribute__((aligned(16)));     /* 64 for positions, 32 for normals */
 
-static const vec_uchar16 k_col0 = {0,1,2,3, 16,17,18,19, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_col1 = {4,5,6,7, 20,21,22,23, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_col2 = {8,9,10,11, 24,25,26,27, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_col3 = {12,13,14,15, 28,29,30,31, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_put2_0 = {0,1,2,3, 4,5,6,7, 16,17,18,19, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_put2_1 = {0,1,2,3, 4,5,6,7, 20,21,22,23, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_put2_2 = {0,1,2,3, 4,5,6,7, 24,25,26,27, 0x80,0x80,0x80,0x80};
-static const vec_uchar16 k_put2_3 = {0,1,2,3, 4,5,6,7, 28,29,30,31, 0x80,0x80,0x80,0x80};
+static const vec_uchar16 k_col0 = {0,1,2,3, 16,17,18,19, Z,Z,Z,Z, Z,Z,Z,Z};
+static const vec_uchar16 k_col1 = {4,5,6,7, 20,21,22,23, Z,Z,Z,Z, Z,Z,Z,Z};
+static const vec_uchar16 k_col2 = {8,9,10,11, 24,25,26,27, Z,Z,Z,Z, Z,Z,Z,Z};
+static const vec_uchar16 k_col3 = {12,13,14,15, 28,29,30,31, Z,Z,Z,Z, Z,Z,Z,Z};
+static const vec_uchar16 k_put2_0 = {0,1,2,3, 4,5,6,7, 16,17,18,19, Z,Z,Z,Z};
+static const vec_uchar16 k_put2_1 = {0,1,2,3, 4,5,6,7, 20,21,22,23, Z,Z,Z,Z};
+static const vec_uchar16 k_put2_2 = {0,1,2,3, 4,5,6,7, 24,25,26,27, Z,Z,Z,Z};
+static const vec_uchar16 k_put2_3 = {0,1,2,3, 4,5,6,7, 28,29,30,31, Z,Z,Z,Z};
 
 static void transpose3(vec_float4 r0, vec_float4 r1, vec_float4 r2, vec_float4 *c, unsigned ncols)
 {
@@ -611,127 +527,233 @@ static void transpose3(vec_float4 r0, vec_float4 r1, vec_float4 r2, vec_float4 *
     if (ncols > 3)
         c[3] = spu_shuffle(spu_shuffle(r0, r1, k_col3), r2, k_put2_3);
 }
-
-static inline vec_float4 skin_pos(vec_float4 p, unsigned idx)
+#define LANE(v, i) spu_shuffle(v, v, ((vec_uchar16){(i)*4,(i)*4+1,(i)*4+2,(i)*4+3, (i)*4,(i)*4+1,(i)*4+2,(i)*4+3, (i)*4,(i)*4+1,(i)*4+2,(i)*4+3, (i)*4,(i)*4+1,(i)*4+2,(i)*4+3}))
+static void skin(vec_float4 *restrict o, unsigned n, int nrm)
 {
-    vec_float4 *c = skin_pos_cols[idx];
-    if (!skin_pos_ok[idx]) {
-        const vec_float4 *r = (const vec_float4 *)(skin_buf + idx * 4u);
-        transpose3(r[0], r[1], r[2], c, 4);
-        skin_pos_ok[idx] = 1;
+    unsigned v;
+    if (rec_off > (unsigned)plan_joint || (unsigned)plan_joint >= rec_off + 16u) load_records((unsigned)plan_joint, n);
+    for (v = 0; v < n; v++, o += 4) {
+        const unsigned i = spu_extract(rec[v], (unsigned)plan_joint - rec_off) & 63u;
+        const vec_float4 *c = skin_pos_cols[i];
+        const vec_float4 p = o[0];
+        if (__builtin_expect(!skin_ok[i], 0)) {
+            const vec_float4 *r = (const vec_float4 *)(skin_buf + i * 4u);
+            transpose3(r[0], r[1], r[2], skin_pos_cols[i], 4);
+            skin_ok[i] = 1;
+        }
+        o[0] = spu_sel(spu_madd(c[2], LANE(p, 2), spu_madd(c[1], LANE(p, 1), spu_madd(c[0], LANE(p, 0), c[3]))), p, k_white_w);
     }
-    return spu_madd(c[2], spu_splats(spu_extract(p, 2)),
-           spu_madd(c[1], spu_splats(spu_extract(p, 1)),
-           spu_madd(c[0], spu_splats(spu_extract(p, 0)), c[3])));
+    if (!nrm) return;
+    o -= n * 4u;
+    for (v = 0; v < n; v++, o += 4) {
+        const unsigned i = spu_extract(rec[v], (unsigned)plan_joint - rec_off) & 31u;
+        const vec_float4 *c = skin_nrm_cols[i];
+        const vec_float4 p = o[1];
+        if (__builtin_expect(!skin_ok[64u + i], 0)) {
+            const uint8_t *b = (const uint8_t *)(skin_buf + 0x400u + 3u * i);
+            transpose3((vec_float4)ldu(b), (vec_float4)ldu(b + 12), (vec_float4)ldu(b + 24), skin_nrm_cols[i], 3);
+            skin_ok[64u + i] = 1;
+        }
+        o[1] = spu_andc(spu_madd(c[2], LANE(p, 2), spu_madd(c[1], LANE(p, 1), spu_mul(c[0], LANE(p, 0)))), (vec_float4)k_white_w);
+    }
 }
 
-static inline vec_float4 skin_nrm(vec_float4 n, unsigned idx)
+/* The attributes the corner's record holds, in its order, and what of them is
+ * wanted at all. */
+static void plan_job(const SpuVtxJob *j)
 {
-    vec_float4 *c = skin_nrm_cols[idx];
-    if (!skin_nrm_ok[idx]) {
-        const uint8_t *b = (const uint8_t *)(skin_buf + 0x400u + 3u * idx);
-        transpose3((vec_float4)ldu(b), (vec_float4)ldu(b + 12), (vec_float4)ldu(b + 24), c, 3);
-        skin_nrm_ok[idx] = 1;
-    }
-    return spu_madd(c[2], spu_splats(spu_extract(n, 2)),
-           spu_madd(c[1], spu_splats(spu_extract(n, 1)),
-                    spu_mul(c[0], spu_splats(spu_extract(n, 0)))));
-}
-
-/* Returns 0 when a job needs the scalar path. */
-static int plan_job(const SpuVtxJob *j)
-{
-    static const uint32_t keep_n[4][4] = {
-        {0, 0, 0, 0}, {~0u, 0, 0, 0}, {~0u, ~0u, 0, 0}, {~0u, ~0u, ~0u, 0}};
     uint32_t off = 0;
     unsigned a;
-    plan_n = 0;
-    for (a = 0; a < j->nattrs; a++) {
+    plan_n = 0; plan_joint = -1;
+    for (a = 0; a < j->nattrs && j->attr[a].kind != SVA_END; a++) {
         const SpuVtxAttr *at = &j->attr[a];
         PlanAttr *pa = &plan[plan_n];
-        unsigned n;
-        if (at->kind == SVA_END)
-            break;
-        if (gather[a])
-            return 0;
-        pa->kind = at->kind; pa->mode = at->mode; pa->fmt = at->fmt;
-        pa->count = at->count; pa->soff = (uint16_t)off; pa->stride = at->stride;
-        n = at->count > 3u ? 3u : at->count;
-        if (at->kind >= SVA_TEX0 && n > 2u)
-            n = 2u;
-        pa->keep = *(const vec_uint4 *)keep_n[n];
-        pa->scale = spu_splats(frac_scale(at->frac));
-        pa->base = window_buf + window_off[a] - (uint32_t)local_base[a] * at->stride;
-        if (at->kind == SVA_PNMTXIDX || at->kind == SVA_TEXMTXIDX)
-            off += 1;
-        else if (at->mode != SVM_DIRECT)
-            off += at->mode == SVM_IDX8 ? 1u : 2u;
-        else if (at->kind == SVA_COL0 || at->kind == SVA_COL1)
-            off += col_bytes(at->fmt);
-        else
-            off += (uint32_t)at->count * fmt_bytes(at->fmt);
-        plan_n++;
+        const unsigned kind = at->kind;
+        if (kind == SVA_PNMTXIDX || kind == SVA_TEXMTXIDX) {
+            if (kind == SVA_PNMTXIDX && j->skin_ea) plan_joint = (int)off;
+            off += 1u;
+            continue;
+        }
+        if (kind != SVA_COL1 && kind < SVA_TEX0 + 4) {
+            pa->kind = (uint8_t)kind; pa->mode = at->mode; pa->fmt = at->fmt; pa->count = at->count;
+            pa->soff = (uint16_t)off; pa->stride = at->stride; pa->attr = (uint8_t)a; pa->far = 0;
+            pa->slot = (uint8_t)(kind == SVA_POS ? 0 : kind == SVA_NRM ? 1 : kind == SVA_COL0 ? 2 : 3 + kind - SVA_TEX0);
+            /* the components are converted from the top of their words */
+            pa->scale = spu_splats(frac_scale(at->frac + (at->fmt <= SVF_S8 ? 24u : 16u)));
+            if (at->frac + 24u > 31u && at->fmt <= SVF_S16)
+                pa->scale = spu_splats(frac_scale(at->frac) * (at->fmt <= SVF_S8 ? 1.0f / 16777216.0f : 1.0f / 65536.0f));
+            plan_n++;
+        }
+        if (at->mode != SVM_DIRECT) off += at->mode == SVM_IDX8 ? 1u : 2u;
+        else if (kind == SVA_COL0 || kind == SVA_COL1) off += col_bytes(at->fmt);
+        else off += (uint32_t)at->count * fmt_bytes(at->fmt);
     }
-    for (a = 0; a < 64; a++) skin_pos_ok[a] = 0;
-    for (a = 0; a < 32; a++) skin_nrm_ok[a] = 0;
+}
+
+/* The triangle list a primitive becomes, numbered from `first`. Must match
+ * batch_indices (gx_render.c) and batch_index_count exactly: the PPU sizes
+ * the draw from the latter before this runs. Each kind repeats after 24
+ * numbers but for a step, so three quadwords and three steps say it all;
+ * what is written past the end belongs to the next primitive. */
+static vec_ushort8 idx_buf[SPU_RUN_MAX_IDX / 8u + 4u] __attribute__((aligned(128)));
+
+static uint32_t emit_indices(uint8_t op, uint32_t first, uint32_t n, uint32_t at)
+{
+    static const vec_ushort8 base[4][3] = {
+        {{0,1,2,3,4,5,6,7}, {8,9,10,11,12,13,14,15}, {16,17,18,19,20,21,22,23}},                /* triangles */
+        {{0,1,2, 2,1,3, 2,3}, {4, 4,3,5, 4,5,6, 6}, {5,7, 6,7,8, 8,7,9}},                       /* strip */
+        {{0,1,2, 0,2,3, 0,3}, {4, 0,4,5, 0,5,6, 0}, {6,7, 0,7,8, 0,8,9}},                       /* fan */
+        {{0,1,2,0,2,3, 4,5}, {6,4,6,7, 8,9,10,8}, {10,11, 12,13,14,12,14,15}}};                 /* quads */
+    static const vec_ushort8 step[4][3] = {
+        {{24,24,24,24,24,24,24,24}, {24,24,24,24,24,24,24,24}, {24,24,24,24,24,24,24,24}},
+        {{8,8,8,8,8,8,8,8}, {8,8,8,8,8,8,8,8}, {8,8,8,8,8,8,8,8}},
+        {{0,8,8,0,8,8,0,8}, {8,0,8,8,0,8,8,0}, {8,8,0,8,8,0,8,8}},
+        {{16,16,16,16,16,16,16,16}, {16,16,16,16,16,16,16,16}, {16,16,16,16,16,16,16,16}}};
+    const vec_ushort8 *b, *st;
+    vec_ushort8 *o = idx_buf + (at >> 3), q0, q1, q2, s0, s1, s2, last;
+    const int m = -(int)((at & 7u) * 2u);
+    const vec_ushort8 keep = (vec_ushort8)spu_rlmaskqwbyte(spu_splats(0xFFFFFFFFu), m);     /* from where on it is ours */
+    uint32_t need, left;
+    unsigned kind;
+    switch (op & 0xF8u) {
+    case 0x90: need = n / 3u * 3u; kind = 0; break;
+    case 0x98: need = n >= 3u ? (n - 2u) * 3u : 0u; kind = 1; break;
+    case 0xA0: need = n >= 3u ? (n - 2u) * 3u : 0u; kind = 2; break;
+    case 0x80: case 0x88: need = n / 4u * 6u; kind = 3; break;
+    default: return at;
+    }
+    if (!need || at + need > SPU_RUN_MAX_IDX)
+        return at;
+    b = base[kind]; st = step[kind];
+    q0 = spu_add(b[0], spu_splats((unsigned short)first)); q1 = spu_add(b[1], spu_splats((unsigned short)first)); q2 = spu_add(b[2], spu_splats((unsigned short)first));
+    s0 = st[0]; s1 = st[1]; s2 = st[2];
+    last = *o;
+    for (left = need + 23u; left >= 24u; left -= 24u) {
+        const vec_ushort8 r0 = spu_rlqwbyte(q0, m), r1 = spu_rlqwbyte(q1, m), r2 = spu_rlqwbyte(q2, m);
+        o[0] = spu_sel(last, r0, keep); o[1] = spu_sel(r0, r1, keep); o[2] = spu_sel(r1, r2, keep);
+        last = r2; o += 3;
+        q0 = spu_add(q0, s0); q1 = spu_add(q1, s1); q2 = spu_add(q2, s2);
+    }
+    *o = last;
+    return at + need;
+}
+
+/* A job's primitives in stream order: one headerless primitive for a plain
+ * job, `prims` commands for a run. NOP padding between commands is skipped. */
+typedef struct {
+    const uint8_t *sb, *vp;
+    uint32_t pos, bytes, left, n, vsize, run;
+    uint8_t  op;
+} PrimWalk;
+
+static void walk_init(PrimWalk *w, const SpuVtxJob *j, const uint8_t *sb)
+{
+    w->sb = sb; w->pos = 0; w->n = 0; w->vsize = j->vert_size;
+    w->run = (j->flags & SPU_JOB_RUN) != 0;
+    w->bytes = j->stream_bytes; w->left = w->run ? j->prims : 1u;
+}
+static int walk_next(PrimWalk *w, const SpuVtxJob *j)
+{
+    if (!w->left) return 0;
+    w->left--;
+    if (!w->run) { w->vp = w->sb; w->n = j->vert_count; w->op = 0; return 1; }
+    while (w->pos < w->bytes && w->sb[w->pos] == 0) w->pos++;
+    if (w->pos + 3u > w->bytes) { w->left = 0; return 0; }
+    w->op = w->sb[w->pos];
+    w->n  = rd16(w->sb + w->pos + 1);
+    w->vp = w->sb + w->pos + 3;
+    w->pos += 3u + w->n * w->vsize;
+    if (w->pos > w->bytes) { w->left = 0; w->n = 0; return 0; }
     return 1;
 }
 
-static void decode_vertex_fast(const uint8_t *vp, vec_float4 *out, int skinning)
+/* The addresses of the next corners' records, at most CHUNK. With `list` the
+ * triangle list too. Never more corners than the PPU reserved, whatever the
+ * stream says by the time it is read: the indices stay inside the draw and
+ * the output inside its reservation. */
+static uint32_t s_nidx;
+static unsigned walk_corners(PrimWalk *w, const SpuVtxJob *j, uint32_t done, int list)
 {
-    vec_float4 pos = spu_splats(0.0f), nrm = {0.0f, 0.0f, 1.0f, 0.0f};
-    vec_float4 tex[4];
-    uint32_t col = 0xFFFFFFFFu;
-    unsigned a, pidx = 0;
-    int have_idx = 0, have_nrm = 0;
-    tex[0] = tex[1] = tex[2] = tex[3] = spu_splats(0.0f);
+    const uint32_t most = j->vert_count - done < CHUNK ? j->vert_count - done : CHUNK;
+    const vec_uint4 four = spu_splats((uint32_t)j->vert_size * 4u);
+    const vec_uint4 ramp = spu_mulo((vec_ushort8)k_0123, (vec_ushort8)spu_splats((uint32_t)j->vert_size));
+    uint32_t at = 0;
+    while (at < most) {
+        uint32_t n, k;
+        if (!w->n) {
+            if (!walk_next(w, j)) break;
+            if (w->n > j->vert_count - done - at) w->n = j->vert_count - done - at;
+            if (list && w->run) s_nidx = emit_indices(w->op, j->idx_first + done + at, w->n, s_nidx);
+            if (!w->n) continue;
+        }
+        n = w->n < most - at ? w->n : most - at;
+        {
+            const int m = -(int)((at & 3u) * 4u);
+            const vec_uint4 keep = spu_rlmaskqwbyte(spu_splats(0xFFFFFFFFu), m);
+            vec_uint4 *o = vptr + (at >> 2), q = spu_add(spu_splats((uint32_t)(uintptr_t)w->vp), ramp), last = *o;
+            for (k = n + 3u; k >= 4u; k -= 4u) {
+                const vec_uint4 r = spu_rlqwbyte(q, m);
+                *o++ = spu_sel(last, r, keep);
+                last = r; q = spu_add(q, four);
+            }
+            if (at & 3u) *o = last;
+        }
+        w->vp += n * w->vsize; w->n -= n; at += n;
+    }
+    if (at & 3u) {                      /* the last group is filled up with the last corner */
+        const vec_uint4 q = vptr[at >> 2];
+        const vec_uint4 rest = spu_rlmaskqwbyte(spu_splats(0xFFFFFFFFu), -(int)((at & 3u) * 4u));
+        vptr[at >> 2] = spu_sel(q, spu_splats(((const uint32_t *)vptr)[at - 1u]), rest);
+    }
+    rec_off = ~0u;
+    return at;
+}
+/* Every index of these corners; the lowest and highest of each attribute. */
+static vec_uint4 s_low[7], s_high[7];
+static void walk_indices(unsigned n)
+{
+    unsigned a;
+    if (plan_joint >= 0 || (plan_n && plan[0].mode != SVM_DIRECT)) load_records(0, n);
+    for (a = 0; a < plan_n; a++)
+        if (plan[a].mode != SVM_DIRECT)
+            read_indices(idx_of[plan[a].slot], plan[a].soff, plan[a].mode, n, &s_low[plan[a].slot], &s_high[plan[a].slot]);
+}
 
+static void do_corners(const SpuVtxJob *j, vec_float4 *o, unsigned n)
+{
+    const unsigned eights = (n + 7u) / 8u;
+    const vec_uint4 none = spu_splats(0u);
+    unsigned a, have = 0;
     for (a = 0; a < plan_n; a++) {
         const PlanAttr *pa = &plan[a];
-        const uint8_t *src = vp + pa->soff;
-        if (pa->kind == SVA_PNMTXIDX) {
-            if (skinning) { pidx = *src & 0x3Fu; have_idx = 1; }
-            continue;
+        find_elements(j, pa, n);
+        switch (pa->slot) {
+        case 0: convert_attr(o, eights, pa, k_white_w, 0, 0); break;
+        case 1: convert_attr(o + 1, eights, pa, none, 0, 0); break;
+        case 2:
+            if (!(have & 1u)) { fill(o, n, (vec_float4)k_white_w); have |= 1u; }
+            colours(o, n, pa->fmt); break;
+        case 3: convert_attr(o + 2, eights, pa, none, 0, (have & 16u) != 0); break;
+        case 4: convert_attr(o + 2, eights, pa, none, 1, (have & 8u) != 0); break;
+        case 5: convert_attr(o + 3, eights, pa, none, 0, (have & 64u) != 0); break;
+        default: convert_attr(o + 3, eights, pa, none, 1, (have & 32u) != 0); break;
         }
-        if (pa->kind == SVA_TEXMTXIDX)
-            continue;
-        if (pa->mode != SVM_DIRECT) {
-            uint32_t idx = pa->mode == SVM_IDX8 ? src[0] : ((uint32_t)src[0] << 8 | src[1]);
-            src = pa->base + idx * pa->stride;
-        }
-        switch (pa->kind) {
-        case SVA_POS: pos = comps(src, pa); break;
-        case SVA_NRM: nrm = comps(src, pa); have_nrm = 1; break;
-        case SVA_COL0: col = color_rgba8(src, pa->fmt); break;
-        case SVA_COL1: break;
-        default:
-            if (pa->kind - SVA_TEX0 < 4u)
-                tex[pa->kind - SVA_TEX0] = comps(src, pa);
-            break;
-        }
+        have |= 1u << pa->slot;
     }
-    if (have_idx) {
-        pos = skin_pos(pos, pidx);
-        if (have_nrm)
-            nrm = skin_nrm(nrm, pidx & 31u);
-    }
-    {
-        union { uint32_t u; float f; } cv;
-        cv.u = col;
-        out[0] = spu_insert(cv.f, pos, 3);
-    }
-    out[1] = spu_insert(0.0f, nrm, 3);
-    out[2] = spu_shuffle(tex[0], tex[1], k_tex2);
-    out[3] = spu_shuffle(tex[2], tex[3], k_tex2);
+    if (!(have & 1u)) fill(o, n, (vec_float4)k_white_w);
+    if (!(have & 2u)) fill(o + 1, n, ((vec_float4){0.0f, 0.0f, 1.0f, 0.0f}));
+    if (!(have & 24u)) fill(o + 2, n, (vec_float4)none);
+    if (!(have & 96u)) fill(o + 3, n, (vec_float4)none);
+    if (plan_joint >= 0) skin(o, n, (have & 2u) != 0);
 }
 
 static void run_job(const SpuVtxJob *j)
 {
     const int run = (j->flags & SPU_JOB_RUN) != 0;
-    uint32_t win_used = 0, stream_skew, stream_len;
-    unsigned a;
+    const int scan = (j->flags & SPU_JOB_SCAN) != 0;
+    uint32_t win_used = 0, stream_skew, stream_len, done = 0;
+    unsigned a, n, far = 0, off_;
     PrimWalk w;
-    PrimSpan ps;
 
     stream_len = run ? j->stream_bytes : (uint32_t)j->vert_count * j->vert_size;
     if (stream_len > sizeof stream_buf - 128u)
@@ -739,112 +761,81 @@ static void run_job(const SpuVtxJob *j)
     stream_skew = dma_get_window(stream_buf, j->stream_ea, stream_len, TAG_IN);
     if (j->skin_ea)
         dma_get(skin_buf, j->skin_ea, SPU_SKIN_BYTES, TAG_IN);
+    plan_job(j);
+    for (a = 0; a < 7u; a++) { s_low[a] = spu_splats(0xFFFFFFFFu); s_high[a] = spu_splats(0u); }
+    for (a = 0; a < 96u; a += 16u) *(vec_uchar16 *)(skin_ok + a) = spu_splats((unsigned char)0);
 
-    if (j->flags & SPU_JOB_SCAN) {
-        /* The PPU handed over the index scan. The indices live in the vertex
-         * stream, so that has to land first -- one extra round trip here, and
-         * none at all on the PPE, which is the side that is short of time. */
-        dma_wait(TAG_IN);
-        for (a = 0; a < j->nattrs; a++) {
-            const SpuVtxAttr *at = &j->attr[a];
-            uint32_t mn = 0xFFFFFFFFu, mx = 0, span, need, off, ao, v2;
-            window_off[a] = 0; local_base[a] = 0; gather[a] = 0;
-            if (at->mode == SVM_DIRECT || at->kind == SVA_END) continue;
-
-            ao = attr_pos(j, a);
-            prim_walk_init(&w, j, stream_buf + stream_skew);
-            while (prim_next(&w, &ps)) {
-                const uint8_t *sp2 = ps.vp + ao;
-                if (ps.n > j->vert_count)
-                    ps.n = j->vert_count;
-                for (v2 = 0; v2 < ps.n; v2++, sp2 += j->vert_size) {
-                    uint32_t idx = (at->mode == SVM_IDX8) ? *sp2 : rd16(sp2);
-                    if (idx < mn) mn = idx;
-                    if (idx > mx) mx = idx;
-                }
-            }
-            if (mn > mx) continue;              /* no vertices at all */
-            local_base[a] = (uint16_t)mn;
+    /* The indices live in the vertex stream, so that has to land first. Which
+     * elements of each array they reach is worked out here, not by the PPE,
+     * which is the side that is short of time. */
+    dma_wait(TAG_IN);
+    walk_init(&w, j, stream_buf + stream_skew);
+    s_nidx = 0;
+    n = walk_corners(&w, j, 0, 1);
+    if (n) walk_indices(n);
+    if (scan && j->vert_count > CHUNK) {        /* the rest of a long one, to look only */
+        PrimWalk l = w;
+        uint32_t at = n, more;
+        while (at < j->vert_count && (more = walk_corners(&l, j, at, 0)) != 0) { walk_indices(more); at += more; }
+        walk_init(&w, j, stream_buf + stream_skew);
+        s_nidx = 0;
+        n = walk_corners(&w, j, 0, 1);
+        walk_indices(n);
+    }
+    for (a = 0; a < plan_n; a++) {
+        PlanAttr *pa = &plan[a];
+        const SpuVtxAttr *at = &j->attr[pa->attr];
+        uint32_t mn, span, need, off, skew;
+        if (pa->mode == SVM_DIRECT) continue;
+        if (scan) {
+            const uint32_t *lo = (const uint32_t *)&s_low[pa->slot], *hi = (const uint32_t *)&s_high[pa->slot];
+            uint32_t mx = hi[0], k;
+            mn = lo[0];
+            for (k = 1; k < 4u; k++) { if (lo[k] < mn) mn = lo[k]; if (hi[k] > mx) mx = hi[k]; }
+            if (mn > mx) continue;              /* no corners at all */
             span = (mx - mn + 1u) * at->stride;
             off  = mn * at->stride;
-            /* Only fetch what the PPU vouched for, and only if it fits. */
-            if (off + span > j->window_len[a]) { gather[a] = 1; st_gjobs++; continue; }
-            need = ((uint32_t)((at->array_ea + off) & 127u) + span + 127u)
-                   & ~127u;
-            if (win_used + need > SPU_VTX_MAX_WINDOW) { gather[a] = 1; st_gjobs++; continue; }
-            window_off[a] = win_used +
-                dma_get_window(window_buf + win_used, at->array_ea + off,
-                               span, TAG_IN);
-            win_used += need;
+        } else { mn = at->base_idx; span = j->window_len[pa->attr]; off = 0; }
+        need = ((uint32_t)((at->array_ea + off) & 127u) + span + 127u) & ~127u;
+        /* Only fetch what the PPU vouched for, and only if it fits. */
+        if (off + span > j->window_len[pa->attr] || win_used + need > SPU_VTX_MAX_WINDOW) {
+            pa->far = 1; st_gjobs++;
+            if (!far++) for (off = 0; off < PIECES; off += 4u) *(vec_uint4 *)(piece_tag + off) = spu_splats(0u);
+            continue;
         }
-        dma_wait(TAG_IN);
-    } else {
-        for (a = 0; a < j->nattrs; a++) {
-            const SpuVtxAttr *at = &j->attr[a];
-            uint32_t need;
-            window_off[a] = 0; local_base[a] = at->base_idx; gather[a] = 0;
-            if (at->mode == SVM_DIRECT || at->kind == SVA_END) continue;
-            need = ((uint32_t)(at->array_ea & 127u) + j->window_len[a] + 127u)
-                   & ~127u;
-            if (win_used + need > SPU_VTX_MAX_WINDOW) continue;
-            window_off[a] = win_used +
-                dma_get_window(window_buf + win_used, at->array_ea,
-                               j->window_len[a], TAG_IN);
-            win_used += need;
-        }
-        dma_wait(TAG_IN);
+        skew = dma_get_window(window_buf + win_used, at->array_ea + off, span, TAG_IN);
+        pa->base = (uint32_t)(uintptr_t)window_buf + win_used + skew - mn * at->stride;
+        win_used += need;
     }
+    if (win_used) dma_wait(TAG_IN);
 
-    {
-        /* Output goes out in chunks of SPU_VTX_MAX_VERTS: 512 vertices are
-         * 45,056 bytes, a multiple of 16, so every chunk after the first
-         * starts DMA-aligned. dest_ea is 16-aligned and its reservation is a
-         * whole number of vertex PAIRS (spu_vtx_reserve: 176 bytes each), so
-         * rounding the last length up to 16 bytes stays inside it. */
-        const int skinning = j->skin_ea != 0;
-        const int fast = plan_job(j);
-        uint32_t done = 0, chunk = 0, nidx = 0, v;
-        float *ov = out_buf;
-        prim_walk_init(&w, j, stream_buf + stream_skew);
-        while (prim_next(&w, &ps)) {
-            /* Never more vertices than the PPU reserved, whatever the stream
-             * says by the time it is read: the indices stay inside the draw
-             * and the output inside its reservation. */
-            if (ps.n > (uint32_t)j->vert_count - done)
-                ps.n = (uint32_t)j->vert_count - done;
-            if (run)
-                nidx = emit_indices(ps.op, j->idx_first + done, ps.n, nidx);
-            for (v = 0; v < ps.n; v++) {
-                if (fast)
-                    decode_vertex_fast(ps.vp + v * j->vert_size, (vec_float4 *)ov, skinning);
-                else
-                    decode_vertex(j, ps.vp + v * j->vert_size, ov, skinning);
-                ov += SPU_RV_FLOATS;
-                done++;
-                if (++chunk == SPU_VTX_MAX_VERTS) {
-                    dma_put(out_buf, j->dest_ea + (uint64_t)(done - chunk) * SPU_RV_BYTES,
-                            chunk * SPU_RV_BYTES, TAG_OUT);
-                    dma_wait(TAG_OUT);
-                    chunk = 0;
-                    ov = out_buf;
-                }
-            }
-        }
-        if (chunk)
-            dma_put(out_buf, j->dest_ea + (uint64_t)(done - chunk) * SPU_RV_BYTES,
-                    (chunk * SPU_RV_BYTES + 15u) & ~15u, TAG_OUT);
-        if (run) {
-            /* A short list is padded with degenerate triangles up to what
-             * the PPU already told the RSX to draw. */
-            if (nidx > j->nidx)
-                nidx = j->nidx;             /* the reservation's size */
-            while (nidx < j->nidx && nidx < SPU_RUN_MAX_IDX)
-                idx_buf[nidx++] = (uint16_t)j->idx_first;   /* degenerate */
-            if (nidx)
-                dma_put(idx_buf, j->idx_ea, (nidx * 2u + 15u) & ~15u, TAG_OUT);
-        }
+    /* Output goes out in chunks: 256 corners are a multiple of 128 bytes, so
+     * every chunk after the first starts DMA-aligned. dest_ea is 16-aligned
+     * and its reservation a whole number of vertex PAIRS (spu_vtx_reserve). */
+    while (n) {
+        do_corners(j, (vec_float4 *)out_buf, n);
+        dma_put(out_buf, j->dest_ea + (uint64_t)done * SPU_RV_BYTES, n * SPU_RV_BYTES, TAG_OUT);
+        done += n;
+        if (done >= j->vert_count) break;
         dma_wait(TAG_OUT);
+        n = walk_corners(&w, j, done, 1);
+        if (n) walk_indices(n);
     }
+    if (run) {
+        /* A short list is padded with degenerate triangles up to what
+         * the PPU already told the RSX to draw. */
+        const uint32_t want = j->nidx < SPU_RUN_MAX_IDX ? j->nidx : SPU_RUN_MAX_IDX;
+        if (s_nidx < want) {
+            const vec_ushort8 v = spu_splats((unsigned short)j->idx_first);   /* degenerate */
+            vec_ushort8 *o = idx_buf + (s_nidx >> 3);
+            *o = spu_sel(*o, v, (vec_ushort8)spu_rlmaskqwbyte(spu_splats(0xFFFFFFFFu), -(int)((s_nidx & 7u) * 2u)));
+            for (off_ = (s_nidx >> 3) + 1u; off_ < (want + 7u) >> 3; off_++) idx_buf[off_] = v;
+        }
+        s_nidx = want;                /* the reservation's size */
+        if (s_nidx)
+            dma_put(idx_buf, j->idx_ea, (s_nidx * 2u + 15u) & ~15u, TAG_OUT);
+    }
+    dma_wait(TAG_OUT);
 }
 
 int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
@@ -877,14 +868,20 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
     publish(SPU_OFF_DONE + g_id * SPU_LINE, next);
     publish(SPU_OFF_HB   + g_id * SPU_LINE, 0xC0DE0001u);
 
+    /* HEAD as last read: jobs below it are there to take, and the ring's
+     * header need not come over again for each of them. */
+    uint32_t head = next, slot = 0, ahead = 0;
     idle_from = dec_now();
     for (;;) {
         uint32_t t_poll = dec_now();
-        fetch_hdr();
-        if (HDR_U32(SPU_OFF_QUIT)) break;
         /* Unsigned compare, so a HEAD that has not yet reached my next slot
          * means idle. HEAD only grows. */
-        if ((int32_t)(HDR_U32(SPU_OFF_HEAD) - next) <= 0) {
+        if ((int32_t)(head - next) <= 0) {
+            fetch_hdr();
+            if (HDR_U32(SPU_OFF_QUIT)) break;
+            head = HDR_U32(SPU_OFF_HEAD);
+        }
+        if ((int32_t)(head - next) <= 0) {
             st_poll += dec_since(t_poll);
             if (dec_since(idle_from) < SPIN_TICKS) continue;
             /* Say so, make sure the PPU can see it, look once more, sleep.
@@ -897,7 +894,8 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
             dma_wait(TAG_OUT);
             spu_dsync();
             fetch_hdr();
-            if (!HDR_U32(SPU_OFF_QUIT) && (int32_t)(HDR_U32(SPU_OFF_HEAD) - next) <= 0)
+            head = HDR_U32(SPU_OFF_HEAD);
+            if (!HDR_U32(SPU_OFF_QUIT) && (int32_t)(head - next) <= 0)
                 (void)spu_read_signal1();
             idle_from = dec_now();
             continue;
@@ -907,11 +905,20 @@ int main(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
         {
             uint32_t t_work = dec_now();
             uint32_t d0 = st_dma;
-            dma_get(&jobslot, g_ring + SPU_OFF_SLOTS +
-                    (uint64_t)(next & (SPU_VTX_RING - 1u)) * sizeof(SpuVtxJobSlot),
-                    sizeof(SpuVtxJobSlot), TAG_IN);
-            dma_wait(TAG_IN);
-            run_job(&jobslot.job);
+            /* The slot of the job after this one comes over while this one is
+             * at work: it was complete before HEAD went past it. */
+            if (!ahead)
+                dma_get(&jobslot[slot], g_ring + SPU_OFF_SLOTS +
+                        (uint64_t)(next & (SPU_VTX_RING - 1u)) * sizeof(SpuVtxJobSlot),
+                        sizeof(SpuVtxJobSlot), TAG_NEXT);
+            dma_wait(TAG_NEXT);
+            ahead = (int32_t)(head - (next + g_nspu)) > 0;
+            if (ahead)
+                dma_get(&jobslot[slot ^ 1u], g_ring + SPU_OFF_SLOTS +
+                        (uint64_t)((next + g_nspu) & (SPU_VTX_RING - 1u)) * sizeof(SpuVtxJobSlot),
+                        sizeof(SpuVtxJobSlot), TAG_NEXT);
+            run_job(&jobslot[slot].job);
+            slot ^= 1u;
             next += g_nspu;            /* skip the slots my peers own */
             publish_done(next);
             st_work += dec_since(t_work);

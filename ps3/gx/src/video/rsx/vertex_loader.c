@@ -552,8 +552,11 @@ int vtx_build_spu_job(const GXCPRegs *cp, unsigned vat, u32 stream_addr,
             GXCompFormat fmt = (GXCompFormat)VAT_NRM_FORMAT(a);
             int sf = spu_fmt(fmt);
             unsigned vectors = VAT_NRM_ELEMENTS(a) ? 3u : 1u;
-            if (vectors != 1u) return -1;       /* NBT frames: PPU path */
-            if (type != GX_ATTR_DIRECT && VAT_NORMAL_INDEX3(a)) return -1;
+            /* With a tangent and a binormal behind it: nothing here uses those (emboss
+             * bump mapping is not drawn, on the PPU path either), so the job takes the
+             * normal and steps over the other two. They lie in the same array element,
+             * and have indices of their own only with INDEX3. */
+            const unsigned idxs = (vectors == 3u && VAT_NORMAL_INDEX3(a)) ? 3u : 1u;
             if (sf < 0 || ADD_ATTR() < 0) return -1;
             AT->kind = SVA_NRM; AT->fmt = (u8)sf; AT->count = 3;
             /* dequantize_normal: s8/u8 divide by 64, s16/u16 by 16384. */
@@ -562,12 +565,12 @@ int vtx_build_spu_job(const GXCPRegs *cp, unsigned vat, u32 stream_addr,
             attr_off[na-1] = vsize;
             if (type == GX_ATTR_DIRECT) {
                 AT->mode = SVM_DIRECT;
-                vsize += 3u * gx_component_size(fmt);
+                vsize += 3u * vectors * gx_component_size(fmt);
             } else {
                 AT->mode = (type == GX_ATTR_INDEX8) ? SVM_IDX8 : SVM_IDX16;
                 AT->stride = (u16)cp->array_stride[ARRAY_NORMAL];
                 AT->array_ea = (u64)cp->array_base[ARRAY_NORMAL];
-                vsize += (type == GX_ATTR_INDEX8) ? 1 : 2;
+                vsize += idxs * ((type == GX_ATTR_INDEX8) ? 1u : 2u);
             }
         }
     }

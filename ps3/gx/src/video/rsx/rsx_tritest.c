@@ -22,8 +22,10 @@
 
 #include <string.h>
 #include <rsx/rsx.h>
+#include "vram.h"
 
-extern gcmContextData *rsx_context(void);
+extern gcmContextData *g_rsx_ctx;
+#define rsx_context() g_rsx_ctx
 
 /* Position and colour, interleaved, in the layout the attribute binding below
  * describes. Clip space directly: the vertex program passes position through,

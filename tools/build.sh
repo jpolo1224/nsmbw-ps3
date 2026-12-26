@@ -14,9 +14,11 @@ export F="-std=gnu++20 -O2 -g1 -w -mcpu=cell -mminimal-toc -fno-strict-aliasing 
   for m in menu_draw menu_art menu_text layout_patch title_biome hud_live death_counter course_records level_timer; do echo "$P/runtime/src/product/nsmbw_$m.cpp"; done
   ls "$R"/ps3/src/*.cpp "$R"/ps3/src/*.S "$R"/ps3/compat/*.c; find "$R/ps3/gx/src" -name '*.c'; } | sort | awk -v p="$N" -v n="$OF" '(NR-1)%n==p%n' > "$O/part"
 one() { n=${1#$P/}; n=${n##*/ps3/}; o=$O/o/${n//\//_}.o
-  case $1 in *.S) $AS -mcpu=cell -Wa,-mregnames -c "$1" -o "$o" 2> "$o.err";; */ps3/gx/*) $AS -std=gnu11 -mcpu=cell -mhard-float -maltivec -mabi=altivec -mminimal-toc -O3 -fcommon -fno-strict-aliasing -D__PS3__ -DNDEBUG -DLOG_LEVEL_COMPILED=3 -I"$R/ps3/gx" -I$PSL1GHT/ppu/include -I$PSL1GHT/ppu/include/rsx -I$PS3DEV/ppu/include -w -c "$1" -o "$o" 2> "$o.err";; *.c) $AS -O2 -mcpu=cell -w -include $R/ps3/compat/ps3compat.h -I"$R/ps3/compat" -I$PSL1GHT/ppu/include -c "$1" -o "$o" 2> "$o.err";; */product/*|*nsmbw_practice.cpp) $CXX $F -Dg_nsmbwCurrentSceneProfile=g_ps3Scene -I"$P/runtime/src/product" -c "$1" -o "$o" 2> "$o.err";; *) $CXX $F -I"$P/runtime/src/product" -c "$1" -o "$o" 2> "$o.err";; esac \
+  case $1 in *.S) $AS -mcpu=cell -Wa,-mregnames -c "$1" -o "$o" 2> "$o.err";; */ps3/gx/*) $AS -std=gnu11 -mcpu=cell -mhard-float -maltivec -mabi=altivec -O3 -fcommon -fno-strict-aliasing -D__PS3__ -DNDEBUG -DLOG_LEVEL_COMPILED=3 -I"$R/ps3/gx" -I$PSL1GHT/ppu/include -I$PSL1GHT/ppu/include/rsx -I$PS3DEV/ppu/include -w -c "$1" -o "$o" 2> "$o.err";; *.c) $AS -O2 -mcpu=cell -w -include $R/ps3/compat/ps3compat.h -I"$R/ps3/compat" -I$PSL1GHT/ppu/include -c "$1" -o "$o" 2> "$o.err";; */product/*|*nsmbw_practice.cpp) $CXX $F -Dg_nsmbwCurrentSceneProfile=g_ps3Scene -I"$P/runtime/src/product" -c "$1" -o "$o" 2> "$o.err";; "$R"/ps3/src/*) $CXX ${F/-mminimal-toc/} -I"$P/runtime/src/product" -c "$1" -o "$o" 2> "$o.err";; *) $CXX $F -I"$P/runtime/src/product" -c "$1" -o "$o" 2> "$o.err";; esac \
   && echo "OK $n" || { echo "FAIL $n"; grep -m4 -E "rror:" "$o.err"; }; }
 export -f one; export R
+# (No -mminimal-toc for the renderer and our own code: with it every small function stores a register only to load it again at
+# once, which a PS3 waits 40 cycles for.)
 xargs -P "$(nproc)" -I{} bash -c 'one {}' < "$O/part" | tee "$O/result" | grep -v ^OK
 echo "$(grep -c ^OK "$O/result") of $(wc -l < "$O/part") files"
 ! grep -q ^FAIL "$O/result"

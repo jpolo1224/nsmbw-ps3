@@ -69,7 +69,8 @@ void rsx_release_block(void *ptr);
 #include <altivec.h>
 #include <stdint.h>
 #include <rsx/rsx.h>
-extern gcmContextData *rsx_context(void);
+extern gcmContextData *g_rsx_ctx;
+static inline gcmContextData *rsx_context(void) { return g_rsx_ctx; }
 /* Vertex-program constant rows from vector registers.
  *
  * rsx_vp_constants takes an array, which on the PPE means the caller stores

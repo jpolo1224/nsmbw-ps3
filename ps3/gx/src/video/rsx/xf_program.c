@@ -21,6 +21,7 @@
  * still works" a check rather than a hope.
  */
 #include "xf_program.h"
+#include "tev_program.h"
 #include "gx_features.h"
 
 #include <string.h>
@@ -348,6 +349,18 @@ static void emit_light(VPEmitter *e, unsigned light, unsigned attn,
 /* Control port `xfshow`: 0 normal, 1 material, 2 lighting, 3 red, 4 raw attribute. */
 int g_xf_show_mode;
 
+/* The first channel's colour with the corners instead of in a constant: small shapes that differ in it share a draw
+ * (gx_render.c). Set before a program is asked for; part of its key. */
+unsigned g_xf_mat_carry;
+
+/* Only where that colour is all there is to the channel: from the register, with no light, for colour and alpha alike. */
+int xf_can_carry_mat(const GXState *g)
+{
+    const u32 c = g->xf.mem[0x100E], a = g->xf.mem[0x1010];
+    return (g_gx_state_mask & GX_STATE_LIGHTING) && g->xf.num_colorchans >= 1 &&
+           !LIT_ENABLE(c) && !LIT_ENABLE(a) && !LIT_MATSRC(c) && !LIT_MATSRC(a);
+}
+
 static void emit_channel(VPEmitter *e, const GXState *g, unsigned chan,
                          unsigned *lights_used, int keep)
 {
@@ -360,11 +373,11 @@ static void emit_channel(VPEmitter *e, const GXState *g, unsigned chan,
 
     /* XR_MAT holds the material colour: the vertex's, or the register's. */
     vp_emit_vec(e, VP_VEC_MOV, XR_MAT, 0, rgbmask, 0,
-                LIT_MATSRC(ccol) ? vp_input(vin)
+                LIT_MATSRC(ccol) || (g_xf_mat_carry && !chan) ? vp_input(vin)
                                  : vp_const(XF_CONST_MATERIAL(chan)),
                 vp_none(), vp_none());
     vp_emit_vec(e, VP_VEC_MOV, XR_MAT, 0, VP_MASK_W, 0,
-                LIT_MATSRC(calp) ? vp_input(vin)
+                LIT_MATSRC(calp) || (g_xf_mat_carry && !chan) ? vp_input(vin)
                                  : vp_const(XF_CONST_MATERIAL(chan)),
                 vp_none(), vp_none());
 
@@ -445,26 +458,28 @@ static void emit_channel(VPEmitter *e, const GXState *g, unsigned chan,
  * this is a divide by one, exact and invisible. Dolphin divides unconditionally
  * in the pixel shader for the same reason.
  *
- * Per vertex rather than per fragment, which is the one place this differs
- * from the hardware. The two agree exactly whenever q is constant across a
- * primitive, and they differ by the usual affine-versus-perspective error when
- * it is not. The trade is deliberate: the fragment unit is the one with the
- * register cliff this whole backend is designed around, and an unconditional
- * per-fragment divide would cost two fragment instructions on every texture
- * fetch in the game -- including the 174,014 title-screen fetches whose q is
- * exactly 1. If a reflective surface ever looks subtly skewed, this is the
- * line to revisit; the exact fix is an RCP and a MUL in tev_program.c's fetch.
+ * Per vertex for a matrix of two rows, where q is 1. A matrix of three rows
+ * is how a title lays a picture of the screen over a surface (the mirror image
+ * in a lake), and there q changes from corner to corner: divided per vertex the
+ * picture bends at every edge of the surface's triangles. Those keep q in w
+ * and the fragment program divides (tev_program.c, g_tev_proj_coords).
  *
  * q == 0 divides by one instead, which is what the hardware does and what
  * Dolphin reproduces. SEQ gives that without a branch: it produces 1 exactly
  * when q is zero, and adding it leaves every other q alone. */
-static void emit_project(VPEmitter *e, unsigned reg)
+static void emit_project(VPEmitter *e, unsigned reg, int later)
 {
     vp_emit_vec(e, VP_VEC_SEQ, XR_TMP2, 0, VP_MASK_X, 0,
                 vp_swizzle(vp_temp(reg), 2, 2, 2, 2), vp_zero_src(), vp_none());
     vp_emit_vec(e, VP_VEC_ADD, XR_TMP2, 0, VP_MASK_X, 0,
                 vp_swizzle(vp_temp(reg), 2, 2, 2, 2), vp_temp(XR_TMP2),
                 vp_none());
+    if (later) {
+        vp_emit_vec(e, VP_VEC_MOV, reg, 0, VP_MASK_W, 0,
+                    vp_swizzle(vp_temp(XR_TMP2), 0, 0, 0, 0), vp_none(), vp_none());
+        emit_set_one(e, reg, VP_MASK_Z);
+        return;
+    }
     vp_emit_sca(e, VP_SCA_RCP, XR_TMP2, 0, VP_MASK_Y, 0,
                 vp_swizzle(vp_temp(XR_TMP2), 0, 0, 0, 0));
     vp_emit_vec(e, VP_VEC_MUL, reg, 0, VP_MASK_X | VP_MASK_Y, 0,
@@ -550,7 +565,7 @@ static void emit_texgen(VPEmitter *e, const GXState *g, unsigned n,
     emit_set_one(e, XR_TCRES, VP_MASK_W | (rows == 3 ? 0u : VP_MASK_Z));
 
     if (!dual) {
-        emit_project(e, XR_TCRES);
+        emit_project(e, XR_TCRES, rows == 3u);
         vp_emit_vec(e, VP_VEC_MOV, VP_OUT_TEX(n), 1, VP_MASK_ALL, 0,
                     vp_temp(XR_TCRES), vp_none(), vp_none());
         return;
@@ -571,7 +586,7 @@ static void emit_texgen(VPEmitter *e, const GXState *g, unsigned n,
                          mirror ? xf_rows_fixed(XFM_POST + (post & 0x3Fu))
                                 : xf_rows_fixed(XF_CONST_POSTMTX(n)), 3);
     emit_set_one(e, XR_TMP, VP_MASK_W);
-    emit_project(e, XR_TMP);
+    emit_project(e, XR_TMP, rows == 3u);
     vp_emit_vec(e, VP_VEC_MOV, VP_OUT_TEX(n), 1, VP_MASK_ALL, 0,
                 vp_temp(XR_TMP), vp_none(), vp_none());
     *post_used |= 1u << n;
@@ -709,18 +724,21 @@ void xf_light_constants(const XFState *xf, unsigned light, f32 out[20])
 
 void xf_material_constants(const XFState *xf, f32 material[8], f32 ambient[8])
 {
+    static f32 of[256];                     /* a division each would hold a PS3 up for 30 cycles */
     unsigned c;
+    if (of[255] == 0.0f)
+        for (c = 0; c < 256; c++) of[c] = (f32)c / 255.0f;
     for (c = 0; c < 2; c++) {
-        u32 m = xf->mem[0x100C + c];        /* material: RGBA, top byte first */
-        u32 a = xf->mem[0x100A + c];        /* ambient:  RGBA                 */
-        material[c * 4 + 0] = (f32)((m >> 24) & 0xFFu) / 255.0f;
-        material[c * 4 + 1] = (f32)((m >> 16) & 0xFFu) / 255.0f;
-        material[c * 4 + 2] = (f32)((m >>  8) & 0xFFu) / 255.0f;
-        material[c * 4 + 3] = (f32)( m        & 0xFFu) / 255.0f;
-        ambient[c * 4 + 0]  = (f32)((a >> 24) & 0xFFu) / 255.0f;
-        ambient[c * 4 + 1]  = (f32)((a >> 16) & 0xFFu) / 255.0f;
-        ambient[c * 4 + 2]  = (f32)((a >>  8) & 0xFFu) / 255.0f;
-        ambient[c * 4 + 3]  = (f32)( a        & 0xFFu) / 255.0f;
+        const u32 m = xf->mem[0x100C + c];  /* material: RGBA, top byte first */
+        const u32 a = xf->mem[0x100A + c];  /* ambient:  RGBA                 */
+        material[c * 4 + 0] = of[m >> 24];
+        material[c * 4 + 1] = of[m >> 16 & 0xFFu];
+        material[c * 4 + 2] = of[m >> 8 & 0xFFu];
+        material[c * 4 + 3] = of[m & 0xFFu];
+        ambient[c * 4 + 0] = of[a >> 24];
+        ambient[c * 4 + 1] = of[a >> 16 & 0xFFu];
+        ambient[c * 4 + 2] = of[a >> 8 & 0xFFu];
+        ambient[c * 4 + 3] = of[a & 0xFFu];
     }
 }
 
@@ -899,6 +917,10 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
                            XF_CONST_TEXMTX(n));
     }
 
+    if (g_tev_carry)
+        vp_emit_vec(e, VP_VEC_MOV, VP_OUT_TEX(TEV_CARRY_COORD), 1, VP_MASK_ALL, 0,
+                    vp_input(VP_IN_TEX(TEV_CARRY_COORD)), vp_none(), vp_none());
+
     if (fog_on)
         emit_fog_coord(e, g, mirror);
 
@@ -923,12 +945,25 @@ int xf_generate(const GXState *g, VPEmitter *e, XFProgramInfo *info)
 
 /* ------------------------------------------------------------------ */
 
+/* The coordinates whose divide by q is left to the fragment program. */
+unsigned xf_projected_coords(const GXState *g)
+{
+    unsigned n, mask = 0;
+    if (!(g_gx_state_mask & GX_STATE_TEXGEN)) return 0;
+    for (n = 0; n < g->xf.num_texgens && n < GX_NUM_TEXCOORD; n++) {
+        const u32 info = g->xf.mem[0x1040 + n];
+        if (TG_PROJ(info) && TG_TYPE(info) != 2 && TG_TYPE(info) != 3) mask |= 1u << n;
+    }
+    return mask;
+}
+
 u64 xf_state_hash(const GXState *g)
 {
     u64 h = 1469598103934665603ull;
 
     #define MIX(v) do { h ^= (u64)(v); h *= 1099511628211ull; } while (0)
     MIX(g_xf_show_mode);
+    MIX(g_tev_carry);
     MIX(g_xf_mirror ? 0x4D4952u : 0u);     /* mirror programs read other rows */
 
     /* Only the shape. The projection and texture matrices live in XF memory and
@@ -963,6 +998,7 @@ u64 xf_state_hash(const GXState *g)
     if ((g_gx_state_mask & GX_STATE_LIGHTING) && g->xf.num_colorchans >= 1) {
         MIX(g->xf.mem[0x100E]); MIX(g->xf.mem[0x100F]);
         MIX(g->xf.mem[0x1010]); MIX(g->xf.mem[0x1011]);
+        MIX(g_xf_mat_carry);
     }
 
     /* Fog: only whether a coordinate is generated at all, and by which of the
