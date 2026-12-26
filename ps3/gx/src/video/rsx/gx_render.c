@@ -3027,6 +3027,15 @@ static int alpha_test_to_gcm(const BPAlphaTest *at, u32 *func, u32 *ref)
     unsigned r0 = at->ref0 & 0xFFu, r1 = at->ref1 & 0xFFu;
     unsigned logic = at->logic & 3u;
 
+    /* Alpha runs from 0 to 255, so "at most 255" and "at least 0" are ALWAYS,
+     * "below 0" and "above 255" NEVER. This game asks for (GEQUAL 128) AND
+     * (LEQUAL 255) in 128 materials: the thorns on the World 5 map, which hide
+     * behind a mask that scrolls over them, wire fences, flowers, leaves. */
+    if ((c0 == 3 && r0 == 255) || (c0 == 6 && r0 == 0)) c0 = 7;
+    if ((c0 == 1 && r0 == 0) || (c0 == 4 && r0 == 255)) c0 = 0;
+    if ((c1 == 3 && r1 == 255) || (c1 == 6 && r1 == 0)) c1 = 7;
+    if ((c1 == 1 && r1 == 0) || (c1 == 4 && r1 == 255)) c1 = 0;
+
     /* AND: an ALWAYS operand contributes nothing, a NEVER operand decides. */
     if (logic == 0) {
         if (c0 == 7 && c1 == 7) return 0;              /* always passes  */
