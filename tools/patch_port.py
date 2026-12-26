@@ -86,6 +86,8 @@ patch(A + "ax_mix_kernels.h", os.path.join(port, A + "ax_mix_kernels.h"),
     ("    return ScaleRampScalar(samples, count, volume, delta);\n#endif", "    if (AxFast::Scale(samples, count, volume, delta)) return static_cast<uint16_t>(volume + count * delta);\n    return ScaleRampScalar(samples, count, volume, delta);\n#endif"),
     ("    MixAccumRamp32Scalar(dst, src, ramp, count);\n#endif", "    if (count && ramp[0] == 0x8000 && ramp[count - 1] == 0x8000) { for (uint32_t i = 0; i < count; i++) dst[i] += src[i]; return; }  // a ramp goes one way\n    MixAccumRamp32Scalar(dst, src, ramp, count);\n#endif"))
 patch(A + "ax_mix.cpp", os.path.join(port, A + "ax_mix.cpp"),
+    # No code of this game reads the sound chip's answers: they piled up, some 9 MB an hour. The chip has one mailbox
+    ("        m_cpuMails.push_back(mail);\n", "        while (m_cpuMails.size() >= 16) m_cpuMails.pop_front();\n        m_cpuMails.push_back(mail);\n"),
     ("            m_mixIdle.wait(lock, [this] { return !m_mixPending", "            AxFast::Clock clock{AxFast::g_waited};\n            m_mixIdle.wait(lock, [this] { return !m_mixPending"),
     ("            try {\n                ExecuteCommandList(", "            try {\n                AxFast::Clock clock{AxFast::g_worked};\n                ExecuteCommandList("),
     ("        accel.Setup(&pb);\n", "        accel.Setup(&pb); AxFast::g_voices++;\n"),

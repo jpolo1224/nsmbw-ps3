@@ -267,6 +267,32 @@ static int tex_entry_clean(TexEntry *e)
  * chain from its first change on. When most of it is new (a film, another
  * course) it still gets a new buffer, as the RSX is reading the old one. */
 static int tex_paletted(unsigned fmt);
+/* A sheet of 1024x1024 used to be decoded whole into main memory first: 4 MB in
+ * one piece, which there may not be after hours of play. The sheet was then not
+ * drawn at all. Now a few lines at a time go through this, and nothing has to be
+ * free. Only the renderer's thread decodes. */
+#define TEX_BAND_LINES 16u
+static u32 s_band[1024u * TEX_BAND_LINES] __attribute__((aligned(128)));
+/* Lines y to y+n of an image, `n` and `y` multiples of eight or the image's end;
+ * dst is where line y goes. argb: as the copies of the screen have it. */
+static int tex_decode_bands(unsigned fmt, u32 addr, u32 w, u32 y, u32 n, u8 *dst, u32 pitch, int argb,
+                            const u16 *pal, unsigned pal_n, unsigned pal_fmt)
+{
+    const u32 bh = tex_block_height((GXTextureFormat)fmt);
+    u32 row_bytes, row, k;
+    if (!bh || !w || w > 1024u || y % bh) return -1;
+    row_bytes = tex_image_bytes((GXTextureFormat)fmt, w, bh);
+    while (n) {
+        const u32 lines = n < TEX_BAND_LINES ? n : TEX_BAND_LINES, at = addr + y / bh * row_bytes;
+        const int rc = pal ? tex_decode_paletted((GXTextureFormat)fmt, at, w, lines, s_band, pal, pal_n, pal_fmt)
+                           : tex_decode((GXTextureFormat)fmt, at, w, lines, s_band);
+        if (rc != 0) return rc;
+        if (argb) for (k = 0; k < w * lines; k++) s_band[k] = s_band[k] >> 8 | s_band[k] << 24;
+        for (row = 0; row < lines; row++, dst += pitch) memcpy(dst, s_band + (size_t)row * w, (size_t)w * 4u);
+        y += lines; n -= lines;
+    }
+    return 0;
+}
 #define TEX_ROWS 256u
 typedef struct {
     u32 addr, wh, fmt, used, made;      /* made: the decode the hashes are of */
@@ -329,7 +355,7 @@ static int rows_update(TexEntry *e)
     TexRows *r = rows_find(e->addr, e->width, e->height, e->fmt);
     const u64 t0 = tex_clock();
     const u32 seq = dirty_seq();
-    u32 i, k, y, x, changed = 0;
+    u32 i, k, x, changed = 0;
     BPTexture t;
     if (!r || r->made != e->made || e->mips > 1 || !e->pixels) return 0;
     for (i = 0; i < r->n; i++) {
@@ -340,18 +366,14 @@ static int rows_update(TexEntry *e)
     }
     if (changed > r->n / 2u) return 0;
     if (changed) {
-        u32 *tight = (u32 *)malloc((size_t)e->width * e->height * 4u);
-        if (!tight) return 0;
         r->stamp++;
         for (i = 0; i < r->n; i = k) {
             for (k = i + 1u; k < r->n && differs[k] == differs[i]; k++) ;
             if (!differs[i]) continue;
-            if (tex_decode((GXTextureFormat)e->fmt, r->addr + i * r->bytes, e->width, (k - i) * r->bh, tight) != 0) { free(tight); return 0; }
-            for (y = 0; y < (k - i) * r->bh; y++)
-                memcpy((u8 *)e->pixels + (size_t)(i * r->bh + y) * e->pitch, tight + (size_t)y * e->width, (size_t)e->width * 4u);
+            if (tex_decode_bands(e->fmt, r->addr, e->width, i * r->bh, (k - i) * r->bh,
+                                 (u8 *)e->pixels + (size_t)(i * r->bh) * e->pitch, e->pitch, 0, NULL, 0, 0) != 0) return 0;
             for (x = i; x < k; x++) { r->h[x] = now[x]; r->at[x] = r->stamp; }
         }
-        free(tight);
         s_texcost.rows += changed;
         rsxInvalidateTextureCache(rsx_context(), GCM_INVALIDATE_TEXTURE);
     }
@@ -522,13 +544,21 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
             u32 *tight;
             if (!pixels)
                 return NULL;
-            /* tex_decode writes a tightly packed image, which is the right
-             * shape for a decoder and the wrong one for the sampler. Decode
-             * into scratch and restripe into the padded buffer; this happens
-             * once per distinct texture, so a second pass over the pixels is
-             * not a cost anything can measure. */
-            tight = (u32 *)malloc((size_t)t->width * t->height * 4u);
-            if (!tight) { rsxFree(pixels); return NULL; }
+            /* An image the game never minifies has no use for a chain, and a
+             * strip of values must be read exactly: both stay in plain order. */
+            const int chain = t->width > 4 && t->height > 4 && ((t->mode0 >> 5) & 3u) != 0 &&
+                !rows_find(t->address, t->width, t->height, t->format) &&
+                (t->width & (t->width - 1)) == 0 &&
+                (t->height & (t->height - 1)) == 0 &&
+                t->width <= 1024 && t->height <= 1024;
+            /* Smaller levels are made from the whole image in main memory. With
+             * no chain, or no room for it, a few lines at a time go straight to
+             * their place: a missing smaller level is better than no image. */
+            tight = chain ? (u32 *)malloc((size_t)t->width * t->height * 4u) : NULL;
+            if (chain && !tight) {
+                static unsigned said;
+                if (said++ < 20) LOG_WARN(LOG_CORE, "no main memory for the smaller levels of a texture of %ux%u, format %u", t->width, t->height, t->format);
+            }
             int drc;
             if (t->format == GX_TF_C4 || t->format == GX_TF_C8 ||
                 t->format == GX_TF_C14X2) {
@@ -550,9 +580,13 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
                         t->address, t->width, t->height, t->format, t->tlut, bp->tlut_mem[poff], bp->tlut_mem[poff + 1], bp->tlut_mem[poff + 2], bp->tlut_mem[poff + 3],
                         g_tlut_last[0], g_tlut_last[1], g_tlut_last[2], g_tlut_last[3]); }
                 }
-                drc = tex_decode_paletted((GXTextureFormat)t->format,
+                drc = tight ? tex_decode_paletted((GXTextureFormat)t->format,
                                           t->address, t->width, t->height,
-                                          tight, bp->tlut_mem + poff, pn, pfmt);
+                                          tight, bp->tlut_mem + poff, pn, pfmt)
+                            : tex_decode_bands(t->format, t->address, t->width, 0, t->height,
+                                          (u8 *)pixels, pitch, 0, bp->tlut_mem + poff, pn, pfmt);
+            } else if (!tight) {
+                drc = tex_decode_bands(t->format, t->address, t->width, 0, t->height, (u8 *)pixels, pitch, 0, NULL, 0, 0);
             } else {
                 drc = tex_decode((GXTextureFormat)t->format, t->address,
                                  t->width, t->height, tight);
@@ -569,7 +603,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
                 rsxFree(pixels);
                 return NULL;
             }
-            {
+            if (tight) {
                 unsigned row;
                 for (row = 0; row < t->height; row++)
                     memcpy((u8 *)pixels + (size_t)row * pitch,
@@ -581,13 +615,7 @@ static TexEntry *texcache_get(const BPTexture *t, const BPState *bp)
              * filter from level 0 (RSX LINEAR textures cannot carry mips, so
              * the chain is swizzled). A generated chain is visually equivalent
              * to the game's own mip data and needs no per-format walking. */
-            /* An image the game never minifies has no use for a chain, and a
-             * strip of values must be read exactly: both stay in plain order. */
-            if (t->width > 4 && t->height > 4 && ((t->mode0 >> 5) & 3u) != 0 &&
-                !rows_find(t->address, t->width, t->height, t->format) &&
-                (t->width & (t->width - 1)) == 0 &&
-                (t->height & (t->height - 1)) == 0 &&
-                t->width <= 1024 && t->height <= 1024) {
+            if (tight) {
                 u32 w = t->width, hgt = t->height, total = 0, nlev = 0;
                 for (;;) {
                     total += w * hgt; nlev++;
@@ -970,6 +998,7 @@ typedef struct {
     u32   pitch;
     u32   bytes;
     u32   serial;       /* the copy generation these pixels came from */
+    u32   frame;        /* the picture it was made in */
     u16   width, height;
     u16   store_w, store_h;   /* fb-density store size (see resolve)  */
 } EfbSurface;
@@ -1174,6 +1203,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     rsxInvalidateTextureCache(c, GCM_INVALIDATE_TEXTURE);
 
     sf->serial = e->serial;
+    sf->frame = s_tex_frame;
     if (e->serial > s_copy_serial) s_copy_serial = e->serial;
     g_gx_render.efb_copies_resolved++;
 
@@ -1627,8 +1657,15 @@ typedef struct {
     u16 w, h;
     u32 have[EFB_COPY_TARGETS];
     u32 part;                           /* TexRows stamp it is up to date with */
+    u32 swept;                          /* picture in which old copies were last looked for */
     u8  on[EFB_COPY_TARGETS];           /* copies stamped into it */
+    u16 on_x[EFB_COPY_TARGETS], on_y[EFB_COPY_TARGETS], on_h[EFB_COPY_TARGETS];     /* and where */
 } TileSheet;
+/* The game draws every one of its turning tiles again in every picture, also
+ * while it is paused. A copy older than this is of a course left since, whose
+ * sheet lay in the same place: the belts of a tower showed up in the walls of
+ * world 5. */
+#define TILE_OLD 8u
 static TileSheet s_sheet[4];
 static u32 s_sheet_full;                        /* no memory for one: when that was */
 u64 g_tile_stamps;
@@ -1673,31 +1710,49 @@ static TileSheet *sheet_for(gcmContextData *c, const TexEntry *e)
         const TexRows *r = rows_find(e->addr, e->width, e->height, e->fmt);
         if (r && s->part != r->stamp) {         /* a few rows of tiles are new */
             const u64 t0 = tex_clock();
-            u32 *tight = (u32 *)malloc((size_t)e->width * r->bh * 4u), q, p;
-            if (!tight) return NULL;
+            u32 q;
             for (q = 0; q < r->n; q++) {
                 if ((s32)(r->at[q] - s->part) <= 0) continue;
-                if (tex_decode((GXTextureFormat)e->fmt, r->addr + q * r->bytes, e->width, r->bh, tight) != 0) continue;
-                for (p = 0; p < e->width * r->bh; p++) s->mem[q * r->bh * e->width + p] = tight[p] >> 8 | tight[p] << 24;
+                if (tex_decode_bands(e->fmt, r->addr, e->width, q * r->bh, r->bh, (u8 *)(s->mem + q * r->bh * e->width), e->width * 4u, 1, NULL, 0, 0) != 0) continue;
                 for (i = 0; i < EFB_COPY_TARGETS; i++) {
                     const EfbCopyTarget *k = efb_copy_entry(i);
                     if (s->on[i] && sheet_place(e, k, &x, &y) && y < (q + 1u) * r->bh && y + k->height > q * r->bh) s->have[i] = 0;
                 }
             }
-            free(tight);
             s->part = r->stamp;
             s->serial = s_copy_serial - 1u;
             rsxInvalidateTextureCache(c, GCM_INVALIDATE_TEXTURE);
             s_texcost.sheet_t += tex_clock() - t0;
         }
     }
+    if (s->made == e->made && s->swept != s_tex_frame) {
+        /* What the last course's copies cover comes back from the sheet, once
+         * this one's own have begun to arrive. */
+        unsigned fresh = 0, old = 0;
+        s->swept = s_tex_frame;
+        for (i = 0; i < EFB_COPY_TARGETS; i++) {
+            const u32 age = s_tex_frame - s_efb_surf[i].frame;
+            if (!sheet_place(e, efb_copy_entry(i), &x, &y)) { old += s->on[i]; continue; }
+            if (s->on[i] && (x != s->on_x[i] || y != s->on_y[i])) old++;        /* its slot has another tile now */
+            fresh += age <= 1u; old += s->on[i] && age > TILE_OLD;
+        }
+        for (i = 0; fresh && old && i < EFB_COPY_TARGETS; i++) {
+            unsigned k;
+            const u32 h = (s->on_h[i] + 3u) & ~3u;
+            if (!s->on[i] || (s_tex_frame - s_efb_surf[i].frame <= TILE_OLD && sheet_place(e, efb_copy_entry(i), &x, &y) &&
+                              x == s->on_x[i] && y == s->on_y[i])) continue;
+            s->on[i] = 0;
+            if (tex_decode_bands(e->fmt, e->addr, e->width, s->on_y[i], h, (u8 *)(s->mem + (u32)s->on_y[i] * e->width), e->width * 4u, 1, NULL, 0, 0) != 0) continue;
+            for (k = 0; k < EFB_COPY_TARGETS; k++)
+                if (s->on[k] && s->on_y[k] < s->on_y[i] + h && s->on_y[k] + s->on_h[k] > s->on_y[i]) s->have[k] = 0;
+            s->serial = s_copy_serial - 1u;
+            rsxInvalidateTextureCache(c, GCM_INVALIDATE_TEXTURE);
+        }
+    }
     if (s->made != e->made) {
         const u64 t0 = tex_clock();
         const TexRows *r = rows_find(e->addr, e->width, e->height, e->fmt);
         const u32 n = (u32)e->width * e->height;
-        u32 *tight = (u32 *)malloc(n * 4u), p;
-        if (!tight) return NULL;
-        if (tex_decode((GXTextureFormat)e->fmt, e->addr, e->width, e->height, tight) != 0) { free(tight); return NULL; }
         if (s->made) {
             /* pictures under way may still read the old one */
             void *m = rsxMemalign(128, n * 4u);
@@ -1705,8 +1760,7 @@ static TileSheet *sheet_for(gcmContextData *c, const TexEntry *e)
             if (m && rsxAddressToOffset(m, &o) == 0) { tex_quarantine_push(s->mem); s->mem = (u32 *)m; s->offset = o; }
             else if (m) rsxFree(m);
         }
-        for (p = 0; p < n; p++) s->mem[p] = tight[p] >> 8 | tight[p] << 24;     /* R,G,B,A to A,R,G,B, as the copies have it */
-        free(tight);
+        if (tex_decode_bands(e->fmt, e->addr, e->width, 0, e->height, (u8 *)s->mem, e->width * 4u, 1, NULL, 0, 0) != 0) return NULL;
         memset(s->have, 0, sizeof s->have);
         if (s->made) s->serial = s_copy_serial;                 /* the last course's tiles stay out of this one */
         for (i = 0; s->made && i < EFB_COPY_TARGETS; i++) s->have[i] = s_efb_surf[i].serial;
@@ -1727,7 +1781,8 @@ static TileSheet *sheet_for(gcmContextData *c, const TexEntry *e)
             gcmTransferSurface ds;
             if (!sf->mem || !k || sf->serial != k->serial || s->have[i] == sf->serial || !sheet_place(e, k, &x, &y)) continue;
             s->have[i] = sf->serial;
-            s->on[i] = 1;
+            if (s_tex_frame - sf->frame > TILE_OLD) continue;
+            s->on[i] = 1; s->on_x[i] = (u16)x; s->on_y[i] = (u16)y; s->on_h[i] = k->height;
             if (!waited) { waited = 1; rsxSetWaitForIdle(c); }
             memset(&sc, 0, sizeof sc); memset(&ds, 0, sizeof ds);
             ds.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8; ds.pitch = (u16)(e->width * 4u); ds.offset = s->offset;

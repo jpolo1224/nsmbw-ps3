@@ -6,7 +6,10 @@
 #include "abi_bridge.h"
 #include "nsmbw_va.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <malloc.h>
+#include <ppu-lv2.h>
 
 extern uint32_t g_ps3Scene;
 
@@ -48,8 +51,28 @@ static void testEffects() {
     }
     *c = saved;
 }
+// Main memory that can still be had, in KB: what the system has left, and what lies free in the program's own part
+void ps3_free_memory(unsigned* system, unsigned* own) {
+    volatile struct { uint32_t total, available; } info = {0, 0}; lv2syscall1(352, uint64_t(uintptr_t(&info)));
+    *system = unsigned(info.available >> 10); *own = unsigned(mallinfo().fordblks) >> 10;
+}
+// debug/main.txt: the KB of main memory to leave in one piece. Read every ten seconds, the rest is taken once
+static void testMemory() {
+    static unsigned s_picture; static bool done;
+    if (done || ++s_picture % 600) return;
+    FILE* f = std::fopen(PS3_USRDIR "/debug/main.txt", "r"); if (!f) return;
+    unsigned leave = 0, took = 0;
+    if (std::fscanf(f, "%u", &leave) == 1 && leave) {
+        void* kept = std::malloc(size_t(leave) << 10);
+        for (size_t size = 1u << 20; kept && size >= 16384; size >>= 1) while (void* m = std::malloc(size)) { *static_cast<volatile char*>(m) = 1; took += unsigned(size >> 10); }
+        std::free(kept); done = true;
+        ps3_log("[test] %u KB of main memory taken, %u left in one piece\n", took, kept ? leave : 0);
+    }
+    std::fclose(f);
+}
 extern "C" void ps3_test_levels() {  // once a picture
     testEffects();
+    testMemory();
     static bool done;
     uint32_t next = 0; Memory::TryRead32(NSMBW_VA(0x80428A40u), next); next >>= 16;
     if (g_ps3Scene != 3 || next != 7) { if (g_ps3Scene == 3) done = false; return; }  // from the map (3) to a level's title card (7)
