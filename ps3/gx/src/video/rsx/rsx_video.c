@@ -145,6 +145,7 @@ static int s_late_flips, s_late_old;
 static volatile u32 s_late_done;
 
 static void lag_observe(void);
+static void lag_queued(void);
 
 static void flip_next(void)
 {
@@ -802,7 +803,7 @@ volatile u32 g_rsx_last_behind;     /* ticks from a picture's last command to it
 u32 g_narrow_pictures, g_narrow_changes;
 static void fit_width(void)
 {
-    static u32 eighths = 8, late, early, seen, since, hold = 300;
+    static u32 eighths = 8, late, early, seen, since, hold = 300, wider;
     static int test = -1;
     extern u32 g_rsx_behind_count;
     const u32 full = g_rsx.efb_width, took = g_rsx_last_behind, least = g_rsx.height >= 1080u ? 5u : 6u;
@@ -825,10 +826,10 @@ static void fit_width(void)
             /* One that takes far too long may go down to the Wii's own 640 columns */
             if (eighths > least || (eighths > 4u && took > 79800u * 20u)) {
                 /* Wider was too much again right away: stay at this one for longer each time */
-                hold = since > 900u ? 300u : hold < 2400u ? hold * 2u : hold;
-                eighths--; since = 0; g_narrow_changes++;
+                hold = !wider || since > 900u ? 300u : hold < 2400u ? hold * 2u : hold;
+                eighths--; since = wider = 0; g_narrow_changes++;
             }
-        } else if (early >= 90u && since >= hold) { eighths++; early = late = since = 0; g_narrow_changes++; }
+        } else if (early >= 90u && since >= hold) { eighths++; early = late = since = 0; wider = 1u; g_narrow_changes++; }
     }
     g_rsx.width = (full * eighths / 8u) & ~7u;
     if (eighths < 8u) g_narrow_pictures++;
@@ -1840,6 +1841,7 @@ void rsx_frame_end(void)
     s_queue[s_queued & 7u] = ((u32)g_rsx.current << 8) | (u32)qid;
     __asm__ volatile("lwsync" ::: "memory");
     rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_PREPARED, s_queued);
+    lag_queued();
     rsx_flush_fenced(g_rsx_ctx);
 
     g_rsx.frames++;
@@ -2153,16 +2155,12 @@ void rsx_set_vertex_base(struct _gcmCtxData *c, u32 base_offset)
 
 static volatile u32 *s_fence_label;
 
-/* How far behind the RSX runs, for rsx_frame_timing. Each frame opens with a
- * fence that lands once the RSX has drawn everything queued before it. When
- * each serial was first queued, and when it is first seen landed (every emit
- * and every vblank looks), gives how long after the CPU queued a frame the RSX
- * finished it, to within a vblank. It adds no RSX commands: the RSX report
- * methods wedged the RSX on this setup. */
+/* How far behind the RSX runs, for rsx_frame_timing and fit_width. It adds no RSX commands: the RSX report methods
+ * wedged the RSX on this setup. */
 #define LAG_SLOTS 16u
 static u64 s_lag_queued_tb[LAG_SLOTS];
-static u32 s_lag_last_queued;
-static u32 s_lag_seen;
+static volatile u32 s_lag_last_queued;
+static volatile u32 s_lag_seen;
 static u64 s_lag_seen_tb;
 static volatile double s_lag_ms, s_lag_period_ms;
 
@@ -2185,27 +2183,40 @@ double rsx_display_hz(void)
     return hz > 0.0 ? hz : 0.0;
 }
 
-/* From the last command of a picture to the RSX being through with it, added up for the log */
+/* From a picture's last command being handed over to the label that says it is finished, added up for the log. The frame
+ * fence cannot tell: it is written after the picture was handed over, goes out with the next one, and so always landed a
+ * whole picture later. */
+static void lag_queued(void)
+{
+    s_lag_queued_tb[s_queued % LAG_SLOTS] = timebase();
+    __asm__ volatile("lwsync" ::: "memory");
+    s_lag_last_queued = s_queued;
+}
 u64 g_rsx_behind_ticks; u32 g_rsx_behind_count, g_rsx_behind_long;
 static void lag_observe(void)
 {
-    u32 done;
+    u32 done, seen = s_lag_seen;
     u64 now;
-    if (!s_fence_label)
+    if (!s_label_prepared)
         return;
-    done = *s_fence_label;
-    if ((s32)(done - s_lag_seen) <= 0 || (s32)(s_lag_last_queued - done) >= (s32)LAG_SLOTS)
+    done = *s_label_prepared;
+    if ((s32)(done - seen) <= 0 || (s32)(s_lag_last_queued - done) < 0 || (s32)(s_lag_last_queued - done) >= (s32)LAG_SLOTS)
         return;
+    if (!__sync_bool_compare_and_swap(&s_lag_seen, seen, done))
+        return;     /* another thread looked at the same moment */
     now = timebase();
     s_lag_ms = (double)(now - s_lag_queued_tb[done % LAG_SLOTS]) / 79800.0;
     g_rsx_last_behind = (u32)(now - s_lag_queued_tb[done % LAG_SLOTS]);
     g_rsx_behind_ticks += now - s_lag_queued_tb[done % LAG_SLOTS]; g_rsx_behind_count++;
     if (now - s_lag_queued_tb[done % LAG_SLOTS] > 79800u * 14u) g_rsx_behind_long++;
     if (s_lag_seen_tb)
-        s_lag_period_ms = (double)(now - s_lag_seen_tb) / 79800.0 / (double)(done - s_lag_seen);
-    s_lag_seen = done;
+        s_lag_period_ms = (double)(now - s_lag_seen_tb) / 79800.0 / (double)(done - seen);
     s_lag_seen_tb = now;
 }
+
+/* For a thread that comes by about every millisecond (ps3/src/sound.cpp): at refreshes alone, a picture that is finished
+ * just after one would count as 16 ms. */
+void rsx_look(void) { lag_observe(); }
 
 void rsx_frame_timing(double *rsx_ms, double *lag_ms, double *period_ms)
 {
@@ -2228,12 +2239,7 @@ void rsx_fence_emit(u32 serial)
 {
     if (!fence_label())
         return;
-    if (serial != s_lag_last_queued) {   /* rsx_fence_wait re-queues the one it waits on */
-        s_lag_queued_tb[serial % LAG_SLOTS] = timebase();
-        s_lag_last_queued = serial;
-    }
     rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_FENCE, serial);
-    lag_observe();
 }
 
 u32 rsx_fence_done(void)

@@ -9,6 +9,8 @@
 #include <audio/audio.h>
 #include <sys/thread.h>
 
+extern "C" void rsx_look(void);  // ps3/gx/src/video/rsx/rsx_video.c: when the RSX is through with a picture
+
 namespace {
 constexpr uint32_t FRAMES = 1u << 14, READY = 1600, MOST = 6400;  // of the game's: 50 ms before it starts, 200 at most
 int16_t s_ring[FRAMES][2];
@@ -24,7 +26,7 @@ void* play(void*) {
     const uint32_t blocks = s_port.numBlocks;
     uint32_t block = (uint32_t(*read) + 1) % blocks; float at = 0; bool playing = false;
     for (;;) {
-        if ((block + blocks - uint32_t(*read)) % blocks > 4) { usleep(1000); continue; }
+        if ((block + blocks - uint32_t(*read)) % blocks > 4) { usleep(1000); rsx_look(); continue; }
         float* out = data + block * AUDIO_BLOCK_SAMPLES * 2;
         uint32_t tail = s_out.load(std::memory_order_relaxed), have = s_in.load(std::memory_order_acquire) - tail;
         if (!playing && have >= READY) playing = true;
