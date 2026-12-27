@@ -503,7 +503,7 @@ static u32 *tex_make_native(const BPTexture *t, const BPState *bp, TexEntry *e)
         }
     }
     e->painted = 0;
-    if (f == GX_TF_CMPR && in && !((uintptr_t)in & 3u) && span >= w * h / 2u && !chain_dxt_clear(in, w, h)) {
+    if (f == GX_TF_CMPR && in && !((uintptr_t)in & 3u) && span >= w * h / 2u && !chain_dxt_clear(in, w, h, levels)) {
         to = (u32 *)tex_memalign(128, chain_dxt_bytes(w, h, levels, 0));
         if (!to) return NULL;
         chain_dxt(in, w, h, levels, to);

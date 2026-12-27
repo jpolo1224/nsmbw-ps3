@@ -135,9 +135,11 @@ static u32 chain_dxt_bytes(u32 w, u32 h, unsigned levels, int game)
     }
     return n;
 }
-static int chain_dxt_clear(const u8 *in, u32 w, u32 h)
+/* Every level is asked: some have a clear rim round the smaller ones only,
+ * which drew black lines where the picture repeats further away. */
+static int chain_dxt_clear(const u8 *in, u32 w, u32 h, unsigned levels)
 {
-    const u32 *p = (const u32 *)in, *end = p + ((w + 7) >> 3) * ((h + 7) >> 3) * 8u;
+    const u32 *p = (const u32 *)in, *end = p + chain_dxt_bytes(w, h, levels, 1) / 4u;
     for (; p < end; p += 2) if (p[0] >> 16 <= (p[0] & 0xFFFFu) && (p[1] & p[1] >> 1 & 0x55555555u)) return 1;
     return 0;
 }
