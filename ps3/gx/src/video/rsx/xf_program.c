@@ -677,6 +677,8 @@ static f32 xf_float(u32 raw)
     return cv.f;
 }
 
+/* debug/none.txt: such a light as bright as can be, to see which shapes have one. */
+int g_xf_light_none;
 void xf_light_constants(const XFState *xf, unsigned light, f32 out[20])
 {
     const u32 *raw = &xf->mem[XF_LIGHT_BASE + (light & 7u) * 16u];
@@ -709,6 +711,18 @@ void xf_light_constants(const XFState *xf, unsigned light, f32 out[20])
     out[15] = 1.0f;
     for (k = 0; k < 3; k++) out[16 + k] = xf_float(raw[13 + k]);  /* direction */
     out[19] = 0.0f;
+    /* A light that shines the same whichever way it points never has its
+     * direction set, so there is whatever the memory held: often no number at
+     * all. The program works with it all the same, and what "no number times
+     * nothing" comes to, and the larger of it and zero, is up to the graphics
+     * chip. Where the direction has no say, or is none, it is nothing. */
+    {
+        const int none = (raw[13] & 0x7F800000u) == 0x7F800000u || (raw[14] & 0x7F800000u) == 0x7F800000u ||
+                         (raw[15] & 0x7F800000u) == 0x7F800000u;
+        if (none || (out[5] == 0.0f && out[6] == 0.0f && out[9] == 0.0f && out[10] == 0.0f))
+            out[16] = out[17] = out[18] = 0.0f;
+        if (none && g_xf_light_none) out[4] = 1e6f;
+    }
 
     /* The spot axis is normalised once per draw rather than once per vertex:
      * it is a constant of the draw, and doing it in the program would be three
