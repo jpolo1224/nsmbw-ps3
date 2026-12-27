@@ -164,6 +164,7 @@ static u32 tex_pitch_for(unsigned width)
 
 static TexEntry s_texcache[TEXCACHE_SLOTS];
 static unsigned efb_surf_let_go(u32 age);
+static unsigned sheets_let_go(u32 age);
 
 /* Graphics memory for a texture or a copy of the screen. When there is none,
  * the textures of courses left long ago go first: until now one only went when
@@ -172,19 +173,21 @@ static unsigned efb_surf_let_go(u32 age);
 static void *tex_memalign(u32 align, u32 bytes)
 {
     static const u32 k_age[4] = {3600u, 600u, 60u, 4u};
-    static u32 refused_at;
+    static u32 refused_at, refused_bytes;
     static unsigned said;
     void *m = rsxMemalign(align, bytes);
     unsigned a, i, let_go = 0, copies = 0;
     if (m)
         return m;
-    if (refused_at && s_tex_frame - refused_at < 8u)
+    /* Only what is as large: a copy of the screen that finds no room must not
+     * keep the sheet with the ground on it, half its size, from looking. */
+    if (refused_at && s_tex_frame - refused_at < 8u && bytes >= refused_bytes)
         return NULL;                    /* looked just now; what the HD pictures give back takes seven */
     tex_quarantine_reap(s_tex_frame, 1);
     m = rsxMemalign(align, bytes);
     for (a = 0; !m && a < 4; a++) {
         if (a < 3)                      /* a copy cannot be made again from the disc: never one just used */
-            copies += efb_surf_let_go(k_age[a]);
+            copies += efb_surf_let_go(k_age[a]) + sheets_let_go(k_age[a]);
         for (i = 0; i < TEXCACHE_SLOTS; i++) {
             TexEntry *e = &s_texcache[i];
             if (!e->valid || !e->pixels || s_tex_frame - e->hash_frame < k_age[a])
@@ -200,7 +203,7 @@ static void *tex_memalign(u32 align, u32 bytes)
     }
     if (!m) {
         hd_drop();                      /* free a few pictures from now */
-        refused_at = s_tex_frame | 1u;
+        refused_at = s_tex_frame | 1u; refused_bytes = bytes;
     }
     if (said < 40) {
         said++;
@@ -1808,6 +1811,19 @@ static int sheet_place(const TexEntry *e, const EfbCopyTarget *k, u32 *x, u32 *y
     if (off & 31u) return 0;
     *x = off % row / 8u; *y = off / row * 4u;
     return *x + k->width <= e->width && *y + k->height <= e->height && k->width < e->width;
+}
+
+/* Memory is short: the sheets of courses left since. */
+static unsigned sheets_let_go(u32 age)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < 4; i++)
+        if (s_sheet[i].mem && s_tex_frame - s_sheet[i].used >= age) {
+            tex_quarantine_push(s_sheet[i].mem);
+            memset(&s_sheet[i], 0, sizeof s_sheet[i]);
+            n++;
+        }
+    return n;
 }
 
 static TileSheet *sheet_for(gcmContextData *c, const TexEntry *e)
