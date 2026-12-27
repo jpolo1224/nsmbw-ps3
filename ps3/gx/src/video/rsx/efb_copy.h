@@ -149,6 +149,10 @@ void efb_copy_drop(EfbCopyTarget *e);
 EfbCopyTarget *efb_copy_entry(unsigned i);
 unsigned efb_copy_index(const EfbCopyTarget *e);
 
+/* Whether target `i` can still be sampled: 0 when it was dropped or the game
+ * has written other things over its memory (which drops it). */
+int efb_copy_alive(unsigned i);
+
 void efb_copy_reset(void);
 
 /* One line for the periodic console report. Returns `buf`. */

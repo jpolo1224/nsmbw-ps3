@@ -163,6 +163,7 @@ static u32 tex_pitch_for(unsigned width)
 }
 
 static TexEntry s_texcache[TEXCACHE_SLOTS];
+static unsigned efb_surf_let_go(u32 age);
 
 /* Graphics memory for a texture or a copy of the screen. When there is none,
  * the textures of courses left long ago go first: until now one only went when
@@ -174,7 +175,7 @@ static void *tex_memalign(u32 align, u32 bytes)
     static u32 refused_at;
     static unsigned said;
     void *m = rsxMemalign(align, bytes);
-    unsigned a, i, let_go = 0;
+    unsigned a, i, let_go = 0, copies = 0;
     if (m)
         return m;
     if (refused_at && s_tex_frame - refused_at < 8u)
@@ -182,6 +183,8 @@ static void *tex_memalign(u32 align, u32 bytes)
     tex_quarantine_reap(s_tex_frame, 1);
     m = rsxMemalign(align, bytes);
     for (a = 0; !m && a < 4; a++) {
+        if (a < 3)                      /* a copy cannot be made again from the disc: never one just used */
+            copies += efb_surf_let_go(k_age[a]);
         for (i = 0; i < TEXCACHE_SLOTS; i++) {
             TexEntry *e = &s_texcache[i];
             if (!e->valid || !e->pixels || s_tex_frame - e->hash_frame < k_age[a])
@@ -201,7 +204,7 @@ static void *tex_memalign(u32 align, u32 bytes)
     }
     if (said < 40) {
         said++;
-        LOG_INFO(LOG_CORE, "graphics memory was full: %u textures let go for %u bytes, %s", let_go, bytes, m ? "which there are now" : "still not enough");
+        LOG_INFO(LOG_CORE, "graphics memory was full: %u textures and %u copies of the screen let go for %u bytes, %s", let_go, copies, bytes, m ? "which there are now" : "still not enough");
     }
     return m;
 }
@@ -1047,9 +1050,12 @@ static void apply_view_state(gcmContextData *c, const GXState *g)
 /* tools/efb_audit.sh and tests/test_efbcopy.c.                                 */
 /* ------------------------------------------------------------------ */
 
-/* One resolved surface per registry slot. Allocated on first use, grown if a
- * later copy to that slot is bigger, never freed while the emulator runs --
- * see the note on efb_copy_index() for why freeing is the dangerous option. */
+/* One resolved surface per registry slot. Allocated on first use and grown if
+ * a later copy to that slot is bigger. A slot goes from one address to the next
+ * as the game moves its buffers, so one that ever held the whole screen used to
+ * keep 8 MB (1080 lines) for a copy of 32x32: after an hour of play there was
+ * no graphics memory left. Now a slot that changes to a much smaller copy gets
+ * a surface that fits, and those of copies that are gone are let go. */
 typedef struct {
     void *mem;
     u32   offset;
@@ -1057,11 +1063,47 @@ typedef struct {
     u32   bytes;
     u32   serial;       /* the copy generation these pixels came from */
     u32   frame;        /* the picture it was made in */
+    u32   used;         /* the picture it was last made or sampled in */
+    u32   addr;         /* the copy it holds */
     u16   width, height;
     u16   store_w, store_h;   /* fb-density store size (see resolve)  */
 } EfbSurface;
 
 static EfbSurface s_efb_surf[EFB_COPY_TARGETS];
+
+/* Surfaces that nothing can sample any more, and with an age also those not
+ * made or sampled for that many pictures. The RSX may still read them: they
+ * wait for its fence like the textures do. */
+static unsigned efb_surf_let_go(u32 age)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < EFB_COPY_TARGETS; i++) {
+        EfbSurface *sf = &s_efb_surf[i];
+        EfbCopyTarget *t = efb_copy_entry(i);
+        int gone;
+        if (!sf->mem || s_tex_frame - sf->used < 60u)
+            continue;
+        gone = !efb_copy_alive(i) || t->serial != sf->serial;
+        if (!gone && (!age || s_tex_frame - sf->used < age))
+            continue;
+        if (!gone)
+            efb_copy_drop(t);
+        tex_quarantine_push(sf->mem);
+        memset(sf, 0, sizeof *sf);
+        n++;
+    }
+    return n;
+}
+
+/* For the log: what the surfaces take, in KB. */
+unsigned gx_copies_kb(unsigned *count)
+{
+    unsigned i, kb = 0, n = 0;
+    for (i = 0; i < EFB_COPY_TARGETS; i++)
+        if (s_efb_surf[i].mem) { kb += s_efb_surf[i].bytes >> 10; n++; }
+    if (count) *count = n;
+    return kb;
+}
 extern int g_light_report;
 static unsigned s_lr_n;
 static u32 s_copy_serial, s_lr_serial;
@@ -1116,6 +1158,16 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     want_pitch = (sf->store_w * 4u + 63u) & ~63u;
     want_bytes = want_pitch * sf->store_h;
     want_bytes = (want_bytes + 0xFFFFu) & ~0xFFFFu;     /* no texture shares its pages */
+    if (sf->mem && sf->addr != e->addr && sf->bytes > want_bytes + (512u << 10)) {
+        void *m = rsxMemalign(65536, want_bytes);       /* none: the large one still does */
+        u32 off;
+        if (m && rsxAddressToOffset(m, &off) == 0) {
+            tex_quarantine_push(sf->mem);
+            sf->mem = m; sf->offset = off; sf->bytes = want_bytes;
+        } else if (m) {
+            rsxFree(m);
+        }
+    }
     if (!sf->mem || sf->bytes < want_bytes) {
         /* Grow rather than reallocate per copy: the same slot is written every
          * time the title re-renders that Mii, and an allocator round trip per
@@ -1134,6 +1186,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
             tex_quarantine_push(sf->mem);
         sf->mem = m; sf->offset = off; sf->bytes = want_bytes;
     }
+    sf->addr   = e->addr;
     sf->pitch  = want_pitch;
     sf->width  = sf->store_w;
     sf->height = sf->store_h;
@@ -1274,7 +1327,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     rsxInvalidateTextureCache(c, GCM_INVALIDATE_TEXTURE);
 
     sf->serial = e->serial;
-    sf->frame = s_tex_frame;
+    sf->frame = sf->used = s_tex_frame;
     if (e->serial > s_copy_serial) s_copy_serial = e->serial;
     g_gx_render.efb_copies_resolved++;
 
@@ -1897,6 +1950,7 @@ static void texcache_bind(gcmContextData *c, unsigned unit, const BPTexture *t,
             }
             EfbSurface *sf = &s_efb_surf[efb_copy_index(ct)];
             if (sf->mem && sf->serial == ct->serial) {
+                sf->used = s_tex_frame;
                 efb_surface_bind(c, unit, t, ct, sf);
                 ufast_note(unit, t, NULL);
                 ct->binds++;
@@ -2630,6 +2684,8 @@ void gx_render_frame_begin(void)
     rsx_fence_emit(s_tex_frame + 1u);
     s_tex_frame++;
     tex_quarantine_reap(s_tex_frame, 0);
+    if (s_tex_frame % 64u == 0)
+        efb_surf_let_go(0);
     {   /* other buttons do these things now: the pictures that show them are made again */
         static u32 asked; unsigned i;
         if (g_pad_pictures_asked != asked) {

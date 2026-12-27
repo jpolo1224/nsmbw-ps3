@@ -20,7 +20,7 @@
 
 uint32_t ps3_sound_gaps();
 void ps3_free_memory(unsigned* system, unsigned* own);
-extern "C" uint32_t g_narrow_pictures, g_narrow_changes; extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost; extern "C" uint64_t g_rsx_behind_ticks; extern "C" uint32_t g_rsx_behind_count, g_rsx_behind_long;
+extern "C" unsigned gx_copies_kb(unsigned* count); extern "C" uint32_t g_narrow_pictures, g_narrow_changes; extern "C" volatile int rsx_hold_flips; extern "C" volatile uint32_t g_flips_lost; extern "C" uint64_t g_rsx_behind_ticks; extern "C" uint32_t g_rsx_behind_count, g_rsx_behind_long;
 extern "C" {
 void spu_vtx_health(uint32_t* left_out, uint32_t* first4, uint32_t* one_by_one, uint32_t* odd);
 struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
@@ -448,6 +448,7 @@ void housekeeping() {
     }
     { static uint64_t left; if (s_skip.count != left) ps3_log("[gx] %llu pictures left out to keep the game at its speed\n", (unsigned long long)(s_skip.count - left)); left = s_skip.count; }
     { unsigned system, own; ps3_free_memory(&system, &own); ps3_log("[ps3] main memory: %u KB not taken yet, %u KB free in what was\n", system, own); }
+    { unsigned n, kb = gx_copies_kb(&n); ps3_log("[gx] copies of the screen: %u, %u KB of graphics memory\n", n, kb); }
     ps3_disc_report();
     {   // is it the RSX that is too slow?
         static uint64_t ticksWas; static uint32_t countWas, longWas; const uint64_t a = g_rsx_behind_ticks; const uint32_t n = g_rsx_behind_count, l = g_rsx_behind_long;

@@ -324,10 +324,26 @@ void efb_copy_invalidate_range(u32 addr, u32 bytes)
     }
 }
 
+int efb_copy_alive(unsigned i)
+{
+    EfbCopyTarget *e = i < EFB_COPY_TARGETS ? &s_targets[i] : NULL;
+    if (!e || !e->valid)
+        return 0;
+    if (guard_intact(e))
+        return 1;
+    e->valid = 0;
+    g_efb_copy.guard_invalidations++;
+    s_find_gen++;
+    s_note_gen++;
+    return 0;
+}
+
 void efb_copy_drop(EfbCopyTarget *e)
 {
     if (e) {
         memset(e, 0, sizeof *e);
+        s_find_gen++;
+        s_note_gen++;
     }
 }
 
