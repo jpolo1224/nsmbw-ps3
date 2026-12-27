@@ -1067,6 +1067,7 @@ typedef struct {
     u32   addr;         /* the copy it holds */
     u16   width, height;
     u16   store_w, store_h;   /* fb-density store size (see resolve)  */
+    u32  small, small_at;    /* kept at a half (1) or a quarter (2) of its size, and since which picture */
 } EfbSurface;
 
 static EfbSurface s_efb_surf[EFB_COPY_TARGETS];
@@ -1114,6 +1115,8 @@ int g_dshot_arm;
 static void efb_clear_now(void);
 static struct { int on, x, y, w, h, z_on, c_on, a_on; unsigned pf; u32 color, z; } s_clr;
 static void efb_clear_channels(gcmContextData *c, int c_on, int a_on, unsigned pf, u32 argb);
+static u32 efb_smaller(u32 n, u32 halvings) { n >>= halvings; return n ? n : 1u; }
+
 static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
 {
     gcmContextData *c = rsx_context();
@@ -1123,7 +1126,7 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
     gcmTransferSurface ds;
     float sx, sy;
     float src_x, src_y, src_w, src_h;
-    u32 want_pitch, want_bytes;
+    u32 want_pitch, want_bytes, full_w, full_h;
 
     if (!c || !g_rsx.inited)
         return;
@@ -1153,7 +1156,11 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
         if (dh < 1) dh = 1;
         if (dw > 2048) dw = 2048;
         if (dh > 2048) dh = 2048;
-        sf->store_w = dw; sf->store_h = dh;
+        full_w = dw; full_h = dh;
+        /* There was no room for the whole of it a moment ago: look again later. */
+        if (sf->small && (sf->addr != e->addr || s_tex_frame - sf->small_at >= 120u))
+            sf->small = 0;
+        sf->store_w = efb_smaller(dw, sf->small); sf->store_h = efb_smaller(dh, sf->small);
     }
     want_pitch = (sf->store_w * 4u + 63u) & ~63u;
     want_bytes = want_pitch * sf->store_h;
@@ -1174,6 +1181,19 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
          * copy is how the texture cache used to bleed video memory. */
         void *m = tex_memalign(65536, want_bytes);
         u32 off;
+        /* No room: a softer picture of it rather than none. The ground of whole
+         * levels goes through such a copy. */
+        while (!m && sf->small < 2u) {
+            sf->small++; sf->small_at = s_tex_frame;
+            sf->store_w = efb_smaller(full_w, sf->small); sf->store_h = efb_smaller(full_h, sf->small);
+            want_pitch = (sf->store_w * 4u + 63u) & ~63u;
+            want_bytes = (want_pitch * sf->store_h + 0xFFFFu) & ~0xFFFFu;
+            if (sf->mem && sf->bytes >= want_bytes)
+                break;
+            m = rsxMemalign(65536, want_bytes);
+        }
+        if (!m && sf->mem && sf->bytes >= want_bytes)
+            goto has_room;
         if (!m) {
             static unsigned refused;
             if (refused++ < 20) LOG_WARN(LOG_CORE, "efb_copy_resolve: rsxMemalign(%u) failed", want_bytes);
@@ -1185,6 +1205,11 @@ static void efb_copy_resolve(const BPCopy *copy, u32 pe_control)
         if (sf->mem)
             tex_quarantine_push(sf->mem);
         sf->mem = m; sf->offset = off; sf->bytes = want_bytes;
+    }
+has_room:
+    if (sf->small && sf->small_at == s_tex_frame) {
+        static unsigned said;
+        if (said++ < 20) LOG_INFO(LOG_CORE, "no room for a copy of the screen: kept at 1/%u of its size, %ux%u", 1u << sf->small, sf->store_w, sf->store_h);
     }
     sf->addr   = e->addr;
     sf->pitch  = want_pitch;
