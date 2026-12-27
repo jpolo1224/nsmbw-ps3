@@ -6,6 +6,7 @@
 #include "memory.h"
 #include "nsmbw_va.h"
 #include "hle_stubs.h"
+#include "../gx/src/video/rsx/pad_pictures.h"
 #include <cstring>
 #include <io/pad.h>
 #include <cstdio>
@@ -130,10 +131,23 @@ Place find() {
     if (mode == 2 || mode == 3) return MENU;  // the title
     return hintList() ? HINTS : paused ? MENU : COURSE;
 }
+// The game's pictures show the buttons that work where the player is, for the first player: NsmbwControlsReadWpad below
+int s_shown[WII_KINDS];
+void showButtons(Place at) {
+    int now[WII_KINDS] = {}; now[WII_PLUS] = PAD_START; now[WII_MINUS] = PAD_SELECT;
+    if (at == COURSE) {
+        static constexpr int kind[] = {WII_TWO, WII_ONE, WII_SHAKE, WII_A}, pad[controls::BUTTONS] = {PAD_CROSS, PAD_CIRCLE, PAD_SQUARE, PAD_TRIANGLE, PAD_L1, PAD_R1, PAD_L2, PAD_R2};
+        for (int i = controls::BUTTONS - 1; i >= 0; i--) if (s_set[0].action[i] < controls::NOTHING) now[kind[s_set[0].action[i]]] = pad[i];
+    } else {
+        now[WII_TWO] = at == HINTS ? PAD_TRIANGLE : PAD_CROSS; now[WII_ONE] = at == MAP ? PAD_SQUARE : PAD_CIRCLE; now[WII_A] = at == HINTS ? PAD_CROSS : PAD_TRIANGLE;
+    }
+    if (std::memcmp(now, s_shown, sizeof now)) { std::memcpy(s_shown, now, sizeof now); g_pad_pictures_asked++; }
+}
 Place place() {
     static int last = -1;
     const Place p = find();
     g_ps3Scene = word(NSMBW_VA(0x80428A42u) - 2u) & 0xFFFFu;
+    showButtons(p);
     if (p != last) { static const char* const name[] = {"a menu", "the map", "a course", "the hint movies"}; last = p; ps3_log("[pad] the buttons are those of %s\n", name[p]); }
     return p;
 }
@@ -157,6 +171,7 @@ void save() {
 
 extern "C" void WPADControlMotor_PS3(int32_t chan, uint32_t on) { if (uint32_t(chan) < controls::PLAYERS) s_rumble[chan] = on == 1; }
 PPC_NATIVE_OVERRIDE_VOID(801E1620, WPADControlMotor_PS3, (int32_t chan, uint32_t on), (chan, on));
+extern "C" int pad_picture_for(int wii) { return wii >= 0 && wii < WII_KINDS ? s_shown[wii] : PAD_NONE; }
 extern "C" void ps3_test_levels();
 extern "C" uint32_t NsmbwControlsPlayerCount() { update(); place(); ps3_test_levels(); overlay_tick(); return s_players ? s_players : 1; }  // called once a picture, first
 extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
