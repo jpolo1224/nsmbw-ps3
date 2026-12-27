@@ -31,6 +31,8 @@ This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC ve
 3. Copy the extracted folder to a USB drive. It has the folders `sys` and `files` in it, and its name doesn't matter.
 4. Plug the drive in and start the game. It finds the files and copies them to the console, so you only need the drive once.
 
+**Why not the ISO itself?** Wii discs are encrypted, and the port doesn't include Nintendo's keys. Dolphin extracts the disc for you, and you only have to do it once.
+
 ## HD textures
 
 1. Get the **DDS** version of a pack made for Dolphin. PNG packs don't work. If it isn't a `.zip`, extract it and pack it again as one.
