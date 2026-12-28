@@ -39,7 +39,7 @@ struct GxSink {  // the same table as in ps3/gx/src/platform/ps3/renderer_glue.c
 static_assert(sizeof(GxSink) == 11 * sizeof(void*));
 // the commonest entries of that table, called straight: a call through a pointer costs a PS3 more than what most of them do
 void mkw_sink_load_cp(void*, uint8_t, uint32_t); void mkw_sink_load_xf(void*, uint16_t, const uint32_t*, unsigned); void mkw_sink_load_bp(void*, uint32_t);
-void mkw_sink_load_index(void*, uint8_t, uint16_t, uint16_t, uint8_t); void mkw_sink_draw(void*, uint8_t, unsigned, uint16_t, const uint8_t*, uint32_t);
+void mkw_sink_load_index(void*, uint8_t, uint16_t, uint16_t, uint8_t); const uint8_t* mkw_sink_load_rows(const uint8_t*, const uint8_t*); void mkw_sink_draw(void*, uint8_t, unsigned, uint16_t, const uint8_t*, uint32_t);
 void mkw_sink_draw_run(void*, unsigned, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 const GxSink* mkw_renderer_sink(void); const uint32_t* mkw_renderer_bp(void); uint32_t dirty_seq(void); int dirty_since(uint32_t, uint32_t, uint32_t);
 int mkw_renderer_stats(char*, unsigned);
@@ -50,7 +50,7 @@ void rsx_ring_release(void);
 extern unsigned long long g_spu_join_ticks, g_ring_wait_ticks, g_flip_wait_ticks;
 extern uint64_t g_ring_wraps, g_kept_hits, g_kept_made, g_kept_changed, g_kept_full, g_spu_jobs;
 extern uint64_t g_ppu_draws, g_ppu_verts, g_spu_too_big;
-extern uint32_t g_keep_used;
+extern uint32_t g_keep_used, g_cuts_known, g_cuts_made;
 void gx_render_texture_cost(char* out, unsigned n);
 extern uint64_t g_sg_count, g_sg_ticks[4];
 extern int g_light_report;
@@ -346,9 +346,8 @@ size_t parse(const uint8_t* const start, size_t n, bool list) {
             case 0x20: case 0x28: case 0x30: case 0x38: {
                 if (have < 5) goto out;
                 before();
-                const uint32_t w = rd<uint32_t>(p + 1);
-                mkw_sink_load_index(nullptr, op, uint16_t(w >> 16), uint16_t(w & 0xFFF), uint8_t((w >> 12 & 15) + 1));
-                p += 5; continue;
+                p = mkw_sink_load_rows(p, end);  // they come in rows, one for each bone and kind
+                continue;
             }
             case 0x40: {
                 if (have < 9) goto out;
@@ -424,6 +423,7 @@ void housekeeping() {
         static uint64_t kept[4]; const uint64_t k[4] = {g_kept_hits, g_kept_made, g_kept_changed, g_spu_jobs};
         if (n0 && n) ps3_log("[gx] shapes a picture: %.0f drawn as they were, %.0f converted jobs; %llu newly kept, %llu had changed; %u KB kept, begun again %llu times\n",
             double(k[0] - kept[0]) / double(n), double(k[3] - kept[3]) / double(n), (unsigned long long)(k[1] - kept[1]), (unsigned long long)(k[2] - kept[2]), g_keep_used >> 10, (unsigned long long)g_kept_full);
+        { static uint32_t w[2]; if (n0 && n) ps3_log("[gx] shapes cut into jobs a picture: %.0f as before, %.1f anew\n", double(uint32_t(g_cuts_known - w[0])) / double(n), double(uint32_t(g_cuts_made - w[1])) / double(n)); w[0] = g_cuts_known; w[1] = g_cuts_made; }
         static uint64_t ppu[3]; const uint64_t q[3] = {g_ppu_draws, g_ppu_verts, g_spu_too_big};
         if (n0 && n) ps3_log("[gx] left to the main processor a picture: %.1f shapes, %.0f points; %.1f shapes were more than one job\n", double(q[0] - ppu[0]) / double(n), double(q[1] - ppu[1]) / double(n), double(q[2] - ppu[2]) / double(n));
         std::memcpy(ppu, q, sizeof ppu);

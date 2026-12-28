@@ -568,7 +568,13 @@ uint64_t spu_vtx_skin_store(const void *src, unsigned bytes, u32 gen)
         }
     }
     d = s_skin + slot * SPU_SKIN_BYTES;
-    memcpy(d, src, bytes);
+    if (bytes == SPU_SKIN_BYTES) {
+        /* What lies between the matrices for places and those for normals is no memory of the Wii's, 3 of the 4.4 KB:
+         * 0x100 words have rows (the last one's matrix reaches a little over), the normals begin at 0x400. */
+        memcpy(d, src, 0x120u * 4u);
+        memcpy(d + 0x400u * 4u, (const u8 *)src + 0x400u * 4u, SPU_SKIN_BYTES - 0x400u * 4u);
+    } else
+        memcpy(d, src, bytes);
     if (bytes < SPU_SKIN_BYTES) memset(d + bytes, 0, SPU_SKIN_BYTES - bytes);
     s_skin_used[slot] = 1;
     s_skin_last[slot] = h;
