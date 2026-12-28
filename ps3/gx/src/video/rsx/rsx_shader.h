@@ -80,7 +80,7 @@ static inline gcmContextData *rsx_context(void) { return g_rsx_ctx; }
  * long ago, and a changed run is written into the command buffer with one
  * vector store per row (NOP words in front align the data). */
 #define RSX_VPC_ROWS 468
-extern f32 g_vpc_shadow[RSX_VPC_ROWS * 4];
+extern f32 g_vpc_shadow[RSX_VPC_ROWS * 4] __attribute__((aligned(16)));    /* said here too: else every row compared is copied to the stack first */
 extern u8  g_vpc_known[RSX_VPC_ROWS];
 u32 *rsx_cmd_reserve(u32 words);
 

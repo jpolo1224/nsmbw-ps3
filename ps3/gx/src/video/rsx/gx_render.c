@@ -15,6 +15,9 @@ static inline vector float vld_u(const u32 *p)
     const float *f = (const float *)p;
     return vec_perm(vec_ld(0, f), vec_ld(15, f), vec_lvsl(0, f));
 }
+/* One of the four in all four places. vec_splat of floats becomes a store, a load and a store and a load of the one number
+ * with this compiler (it goes by vec_extract): four waits of forty cycles for what is one instruction. The builtin of that instruction fares the same. */
+#define VSPLAT(v, n) __extension__ ({ vector float all_; __asm__("vspltw %0,%1,%2" : "=v"(all_) : "v"((vector float)(v)), "i"(n)); all_; })
 #include "tev_program.h"
 #include "fp_tidy.h"
 #include "xf_program.h"
@@ -4209,7 +4212,7 @@ static int small_put(const GXState *g, u32 addr, u32 n, u32 vsize, u32 carried, 
                 if (s->kind == SVA_POS) at = v; else tex[s->kind - SVA_TEX0] = v;
             }
         }
-        at = vec_madd(vec_splat(at, 0), c0, vec_madd(vec_splat(at, 1), c1, vec_madd(vec_splat(at, 2), c2, c3)));
+        at = vec_madd(VSPLAT(at, 0), c0, vec_madd(VSPLAT(at, 1), c1, vec_madd(VSPLAT(at, 2), c2, c3)));
         vec_st(vec_sel(at, (vector float)col, last), 0, (f32 *)&out[i]);
         vec_st(behind.v, 16, (f32 *)&out[i]);
         vec_st(vec_perm(tex[0], tex[1], pair), 32, (f32 *)&out[i]);
@@ -5083,7 +5086,7 @@ decode_done:
         {
             extern u32 g_xf_generation;
             static u32 lk[8]; static int lk_valid;
-            u32 k2v[8];
+            u32 k2v[8];             /* compared word by word: they stay in registers, memcmp would read back what was just stored */
             k2v[0]=g_xf_generation ^ (s_const_epoch << 16); k2v[1]=posmtx_idx;
             k2v[2]=texmtx_idx[0] | (texmtx_idx[1]<<8) |
                    (texmtx_idx[2]<<16) | (texmtx_idx[3]<<24);
@@ -5093,9 +5096,11 @@ decode_done:
             k2v[5]=g->xf.mem[0x101A]; /* viewport z scale raw */
             k2v[6]=g->xf.mem[0x101D]; /* viewport z offset raw */
             k2v[7]=posmtx_idx == 0xFFu ? mem_read8(data_addr) & 0x3Fu : 0;
-            if (lk_valid && memcmp(k2v, lk, sizeof lk) == 0)
+            if (lk_valid && !((k2v[0] ^ lk[0]) | (k2v[1] ^ lk[1]) | (k2v[2] ^ lk[2]) | (k2v[3] ^ lk[3]) |
+                              (k2v[4] ^ lk[4]) | (k2v[5] ^ lk[5]) | (k2v[6] ^ lk[6]) | (k2v[7] ^ lk[7])))
                 goto matrices_done;
-            memcpy(lk, k2v, sizeof lk); lk_valid = 1;
+            lk[0] = k2v[0]; lk[1] = k2v[1]; lk[2] = k2v[2]; lk[3] = k2v[3]; lk[4] = k2v[4]; lk[5] = k2v[5]; lk[6] = k2v[6]; lk[7] = k2v[7];
+            lk_valid = 1;
         }
 
         {
@@ -5110,19 +5115,16 @@ decode_done:
             const vector float w1 = (vector float){0.0f, 0.0f, 0.0f, 1.0f};
             vector float m0, m1, m2, c0, c1, c2, c3;
             {
-                u32 pk[12];
-                union { f32 f; u32 u; } pu;
-                unsigned q;
-                for (q = 0; q < 6; q++) { pu.f = g->xf.projection[q]; pk[q] = pu.u; }
-                pk[6] = g->xf.projection_orthographic;
-                pk[7] = g->xf.mem[0x101A]; pk[8] = g->xf.mem[0x101D];
-                pk[9] = g->xf.mem[0x1019]; pk[10] = g->xf.mem[0x101C];
-                pk[11] = (u32)g_gx_state_mask;
-                if (!s_pkey_valid || memcmp(pk, s_pkey, sizeof pk) != 0) {
+                const u32 *const pf = (const u32 *)g->xf.projection;    /* its bits, where they lie */
+                const u32 p0 = pf[0], p1 = pf[1], p2 = pf[2], p3 = pf[3], p4 = pf[4], p5 = pf[5], p6 = g->xf.projection_orthographic,
+                          p7 = g->xf.mem[0x101A], p8 = g->xf.mem[0x101D], p9 = g->xf.mem[0x1019], p10 = g->xf.mem[0x101C], p11 = (u32)g_gx_state_mask;
+                if (!s_pkey_valid || ((p0 ^ s_pkey[0]) | (p1 ^ s_pkey[1]) | (p2 ^ s_pkey[2]) | (p3 ^ s_pkey[3]) | (p4 ^ s_pkey[4]) | (p5 ^ s_pkey[5]) |
+                                      (p6 ^ s_pkey[6]) | (p7 ^ s_pkey[7]) | (p8 ^ s_pkey[8]) | (p9 ^ s_pkey[9]) | (p10 ^ s_pkey[10]) | (p11 ^ s_pkey[11]))) {
                     gx_projection_matrix(&g->xf, P);
                     s_P[0] = vec_ld(0, P);  s_P[1] = vec_ld(16, P);
                     s_P[2] = vec_ld(32, P); s_P[3] = vec_ld(48, P);
-                    memcpy(s_pkey, pk, sizeof pk);
+                    s_pkey[0] = p0; s_pkey[1] = p1; s_pkey[2] = p2; s_pkey[3] = p3; s_pkey[4] = p4; s_pkey[5] = p5;
+                    s_pkey[6] = p6; s_pkey[7] = p7; s_pkey[8] = p8; s_pkey[9] = p9; s_pkey[10] = p10; s_pkey[11] = p11;
                     s_pkey_valid = 1;
                 }
             }
@@ -5137,8 +5139,8 @@ decode_done:
                 m1 = vld_u(raw + 4);
                 m2 = vld_u(raw + 8);
             }
-#define CROW(p) vec_madd(vec_splat(p, 0), m0, vec_madd(vec_splat(p, 1), m1, \
-                    vec_madd(vec_splat(p, 2), m2, vec_madd(vec_splat(p, 3), w1, zero))))
+#define CROW(p) vec_madd(VSPLAT(p, 0), m0, vec_madd(VSPLAT(p, 1), m1, \
+                    vec_madd(VSPLAT(p, 2), m2, vec_madd(VSPLAT(p, 3), w1, zero))))
             c0 = CROW(s_P[0]); c1 = CROW(s_P[1]); c2 = CROW(s_P[2]); c3 = CROW(s_P[3]);
 #undef CROW
             rsx_vpc_rows(XF_CONST_PROJ, 4, c0, c1, c2, c3);
@@ -5208,9 +5210,9 @@ decode_done:
             k3[1] = sh->xinfo->lights_used;
             k3[2] = sh->xinfo->uses_channels;
             k3[3] = sh->xinfo->post_used;
-            if (lk3_valid && memcmp(k3, lk3, sizeof lk3) == 0)
+            if (lk3_valid && !((k3[0] ^ lk3[0]) | (k3[1] ^ lk3[1]) | (k3[2] ^ lk3[2]) | (k3[3] ^ lk3[3])))
                 goto lights_done;
-            memcpy(lk3, k3, sizeof lk3); lk3_valid = 1;
+            lk3[0] = k3[0]; lk3[1] = k3[1]; lk3[2] = k3[2]; lk3[3] = k3[3]; lk3_valid = 1;
         }
 
         /* Post-transform ("dual") matrices, for the texgens that select one.

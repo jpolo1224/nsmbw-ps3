@@ -200,15 +200,80 @@ static inline void xf_places(GXState *g, u32 addr, const u8 *from, unsigned coun
     }
 }
 
+/* Nearly every indexed load is one of a row of the same kind: three rows of a matrix (0x20) or a normal's nine numbers (0x28), out of
+ * one list. What the list and the counters ask for is done once for the row, and the numbers are always written: nearly all
+ * of them are new. Gives back where it stopped: at the end of the row, or at one that is not like that. */
+static const u8 *xf_row(GXState *g, const u8 *p, const u8 *end)
+{
+    const u8 op = *p, normal = op >> 3 & 1;
+    const u32 base = g->parser.cp.array_base[12u + normal], stride = g->parser.cp.array_stride[12u + normal];
+    u32 from = 0, room = 0, any = 0;
+#ifdef __ALTIVEC__
+    vector unsigned int other = vec_splat_u32(0);
+#endif
+    while (end - p >= 5 && *p == op) {
+        const u32 w = dol_be32(p + 1), addr = w & 0xFFFu, src = base + (w >> 16) * stride;
+        if (normal ? (w & 0xF000u) != 0x8000u || addr - 0x400u > 0x60u - 9u : (w & 0xF003u) != 0xB000u || addr > 120u - 12u)
+            break;
+        if (src - from >= room) {           /* another stretch of memory than the last ones */
+            const u32 span = mem_valid_span(src);
+            if (span < 48u) break;
+            from = src; room = span - 47u;
+        }
+        if (end - p >= 20 && p[15] == op)   /* the matrix after the next two: the game has just written it, on the other thread */
+            __builtin_prefetch(g_renderer_arena + mem_fold(base + (dol_be32(p + 16) >> 16) * stride));
+        const u8 *const at = g_renderer_arena + mem_fold(src);
+        u32 *const to = g->xf.mem + addr;
+#ifdef __ALTIVEC__
+        if (!normal) {
+            const vector unsigned char by = vec_lvsl(0, at);
+            const vector unsigned int q0 = vec_ld(0, (const u32 *)at), q1 = vec_ld(16, (const u32 *)at),
+                                      q2 = vec_ld(32, (const u32 *)at), q3 = vec_ld(47, (const u32 *)at);
+            const vector unsigned int v0 = vec_perm(q0, q1, by), v1 = vec_perm(q1, q2, by), v2 = vec_perm(q2, q3, by);
+            other = vec_or(other, vec_or(vec_xor(v0, vec_ld(0, to)), vec_or(vec_xor(v1, vec_ld(0, to + 4)), vec_xor(v2, vec_ld(0, to + 8)))));
+            vec_st(v0, 0, to); vec_st(v1, 0, to + 4); vec_st(v2, 0, to + 8);
+            p += 5;
+            continue;
+        }
+#endif
+        {
+            const u32 a0 = dol_be32(at), a1 = dol_be32(at + 4), a2 = dol_be32(at + 8), a3 = dol_be32(at + 12), a4 = dol_be32(at + 16),
+                      a5 = dol_be32(at + 20), a6 = dol_be32(at + 24), a7 = dol_be32(at + 28), a8 = dol_be32(at + 32);
+            any |= (a0 ^ to[0]) | (a1 ^ to[1]) | (a2 ^ to[2]) | (a3 ^ to[3]) | (a4 ^ to[4]) | (a5 ^ to[5]) | (a6 ^ to[6]) | (a7 ^ to[7]) | (a8 ^ to[8]);
+            to[0] = a0; to[1] = a1; to[2] = a2; to[3] = a3; to[4] = a4; to[5] = a5; to[6] = a6; to[7] = a7; to[8] = a8;
+        }
+#ifndef __ALTIVEC__
+        if (!normal) for (unsigned k = 9; k < 12u; k++) { const u32 v = dol_be32(at + 4u * k); any |= to[k] ^ v; to[k] = v; }
+#endif
+        p += 5;
+    }
+#ifdef __ALTIVEC__
+    if (!vec_all_eq(other, vec_splat_u32(0))) any = 1;
+#endif
+    if (any) {
+        g_xf_generation++;
+        if (normal) g->xf.mirror_dirty_nrm = ~0u; else g->xf.mirror_dirty_pos = ~0ull;
+    }
+    return p;
+}
+
 /* Indexed loads, a row of them: a body sets every bone it uses like this before each of its shapes. Five bytes each,
  * the command, then index, count and address. Gives back where the row ends. */
 const u8 *gx_state_load_rows(GXState *g, const u8 *p, const u8 *end)
 {
     const GXCPRegs *const cp = &g->parser.cp;
     while (end - p >= 5 && (*p & 0xE7u) == 0x20u) {
+        if ((*p & 0xF7u) == 0x20u) {
+            const u8 *const q = xf_row(g, p, end);
+            if (q != p) { p = q; continue; }
+        }
         const u32 w = dol_be32(p + 1), addr = w & 0xFFFu, count = (w >> 12 & 15u) + 1u;
         const unsigned array = 12u + (*p >> 3 & 3u);
         const u32 src = cp->array_base[array] + (w >> 16) * cp->array_stride[array];
+        if (end - p >= 20 && (p[15] & 0xE7u) == 0x20u) {    /* the matrix after the next two: the game has just written it, on the other thread */
+            const unsigned later = 12u + (p[15] >> 3 & 3u);
+            __builtin_prefetch(g_renderer_arena + mem_fold(cp->array_base[later] + (dol_be32(p + 16) >> 16) * cp->array_stride[later]));
+        }
         if (XF_MATRICES(addr, count) && mem_valid_span(src) >= count * 4u)
             xf_places(g, addr, g_renderer_arena + mem_fold(src), count);
         else

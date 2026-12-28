@@ -15,6 +15,7 @@ template <class T> static T vec_perm(T a, T b, VB by) { VU x = (VU)a, y = (VU)b,
 static VF vec_ctf(VI v, int) { VF r; for (int i = 0; i < 4; i++) r[i] = float(v[i]); return r; }
 static VF vec_madd(VF a, VF b, VF c) { VF r; for (int i = 0; i < 4; i++) r[i] = fmaf(a[i], b[i], c[i]); return r; }
 static VF vec_splat(VF a, int n) { VF r = {a[n], a[n], a[n], a[n]}; return r; }
+#define VSPLAT vec_splat
 static VF vec_sel(VF a, VF b, VU m) { return (VF)(((VU)a & ~m) | ((VU)b & m)); } static VU vec_or(VU a, VU b) { return a | b; }
 static VF vec_mergeh(VF a, VF b) { VF r = {a[0], b[0], a[1], b[1]}; return r; } static VF vec_mergel(VF a, VF b) { VF r = {a[2], b[2], a[3], b[3]}; return r; }
 static void vec_st(VF v, int o, f32* p) { memcpy((u8*)p + o, &v, 16); }
