@@ -620,6 +620,16 @@ void mkw_sink_load_index(void *ctx, uint8_t op, uint16_t index, uint16_t xf_addr
         gx_state_load_index(gx_state(), op, index, xf_addr, count);
 }
 
+/* A row of them, straight from the commands; where it ends. */
+const uint8_t *mkw_sink_load_rows(const uint8_t *p, const uint8_t *end)
+{
+    if (s_ready)
+        return gx_state_load_rows(gx_state(), p, end);
+    while (end - p >= 5 && (*p & 0xE7u) == 0x20u)
+        p += 5;
+    return p;
+}
+
 void mkw_sink_draw(void *ctx, uint8_t primitive, unsigned vat, uint16_t count,
                       const uint8_t *vertices, uint32_t vertex_size)
 {

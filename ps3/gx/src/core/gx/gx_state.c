@@ -147,26 +147,36 @@ static int xf_unchanged(const GXState *g, u16 addr, const u32 *values, unsigned 
     return 1;
 }
 
-/* Rows of the matrix memories alone, which is most of what is loaded: compared and stored at once, wherever the
- * values lie. Nothing but the places' own numbers hangs on these (xf_note_region, xf_decode, programs: other addresses). */
-static void xf_places(GXState *g, u32 addr, const u8 *from, unsigned count)
+/* All of the matrix memories: places and textures, normals, and what comes after the textures'. */
+#define XF_MATRICES(a, n) ((u32)(a) + (n) <= 0x100u || ((a) >= 0x400u && (u32)(a) + (n) <= 0x460u) || ((a) >= 0x500u && (u32)(a) + (n) <= 0x600u))
+
+/* Matrices, which is most of what is loaded: compared and stored at once, wherever the values lie. A picture has
+ * thousands, nearly all of twelve words (three rows) or nine (a normal's), so these two have a way of their own.
+ * Nothing but the counters hangs on them (xf_note_region, xf_decode, programs: other addresses). What the mirror has
+ * to take over again is all of it: nothing uses the mirror, and to work out the rows takes a PS3 longer than the rest. */
+static inline void xf_places(GXState *g, u32 addr, const u8 *from, unsigned count)
 {
     u32 *const to = g->xf.mem + addr;
     unsigned i;
-#ifdef __ALTIVEC__
-    if (!((addr | count) & 3u)) {
-        const vector unsigned char by = vec_lvsl(0, from);
-        vector unsigned int v[4], other = vec_splat_u32(0);
-        const unsigned rows = count >> 2;
-        for (i = 0; i < rows; i++) {
-            /* both ends each time: values that lie on a boundary have nothing of the row before */
-            v[i] = vec_perm(vec_ld(0, (const u32 *)(from + i * 16u)), vec_ld(15, (const u32 *)(from + i * 16u)), by);
-            other = vec_or(other, vec_xor(v[i], vec_ld(0, to + i * 4u)));
-        }
-        if (vec_all_eq(other, vec_splat_u32(0)))
+    if (count == 9u) {
+        const u32 a0 = dol_be32(from), a1 = dol_be32(from + 4), a2 = dol_be32(from + 8), a3 = dol_be32(from + 12), a4 = dol_be32(from + 16),
+                  a5 = dol_be32(from + 20), a6 = dol_be32(from + 24), a7 = dol_be32(from + 28), a8 = dol_be32(from + 32);
+        const u32 b0 = to[0], b1 = to[1], b2 = to[2], b3 = to[3], b4 = to[4], b5 = to[5], b6 = to[6], b7 = to[7], b8 = to[8];
+        if (!((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3) | (a4 ^ b4) | (a5 ^ b5) | (a6 ^ b6) | (a7 ^ b7) | (a8 ^ b8)))
             return;
-        for (i = 0; i < rows; i++)
-            vec_st(v[i], 0, to + i * 4u);
+        to[0] = a0; to[1] = a1; to[2] = a2; to[3] = a3; to[4] = a4; to[5] = a5; to[6] = a6; to[7] = a7; to[8] = a8;
+    } else
+#ifdef __ALTIVEC__
+    if (count == 12u && !(addr & 3u)) {
+        const vector unsigned char by = vec_lvsl(0, from);
+        const vector unsigned int q0 = vec_ld(0, (const u32 *)from), q1 = vec_ld(16, (const u32 *)from),
+                                  q2 = vec_ld(32, (const u32 *)from), q3 = vec_ld(47, (const u32 *)from);
+        /* values that lie on a boundary have nothing of the next sixteen bytes: then only the first of the two counts */
+        const vector unsigned int v0 = vec_perm(q0, q1, by), v1 = vec_perm(q1, q2, by), v2 = vec_perm(q2, q3, by);
+        const vector unsigned int o0 = vec_xor(v0, vec_ld(0, to)), o1 = vec_xor(v1, vec_ld(0, to + 4)), o2 = vec_xor(v2, vec_ld(0, to + 8));
+        if (vec_all_eq(vec_or(vec_or(o0, o1), o2), vec_splat_u32(0)))
+            return;
+        vec_st(v0, 0, to); vec_st(v1, 0, to + 4); vec_st(v2, 0, to + 8);
     } else
 #endif
     {
@@ -179,16 +189,39 @@ static void xf_places(GXState *g, u32 addr, const u8 *from, unsigned count)
             to[i] = dol_be32(from + i * 4u);
     }
     g_xf_generation++;
-    if (addr < 0x100u)
-        g->xf.mirror_dirty_pos |= (2ull << ((addr + count - 1u) >> 2)) - (1ull << (addr >> 2));
-    else
-        g->xf.mirror_dirty_nrm |= (u32)((2ull << ((addr + count - 1u - 0x400u) / 3u)) - (1ull << ((addr - 0x400u) / 3u)));
+    if (addr >= 0x500u) {
+        g_xf_post_generation++; g_xf_rest_generation++; g_xf_rest_last = addr;
+        g->xf.mirror_dirty_post = ~0ull;
+    } else if (addr >= 0x400u) {
+        g->xf.mirror_dirty_nrm = ~0u;
+    } else {
+        if (addr + count > 120u) { g_xf_rest_generation++; g_xf_rest_last = addr; }
+        g->xf.mirror_dirty_pos = ~0ull;
+    }
+}
+
+/* Indexed loads, a row of them: a body sets every bone it uses like this before each of its shapes. Five bytes each,
+ * the command, then index, count and address. Gives back where the row ends. */
+const u8 *gx_state_load_rows(GXState *g, const u8 *p, const u8 *end)
+{
+    const GXCPRegs *const cp = &g->parser.cp;
+    while (end - p >= 5 && (*p & 0xE7u) == 0x20u) {
+        const u32 w = dol_be32(p + 1), addr = w & 0xFFFu, count = (w >> 12 & 15u) + 1u;
+        const unsigned array = 12u + (*p >> 3 & 3u);
+        const u32 src = cp->array_base[array] + (w >> 16) * cp->array_stride[array];
+        if (XF_MATRICES(addr, count) && mem_valid_span(src) >= count * 4u)
+            xf_places(g, addr, g_renderer_arena + mem_fold(src), count);
+        else
+            gx_state_load_index(g, *p, (u16)(w >> 16), (u16)addr, (u8)count);
+        p += 5;
+    }
+    return p;
 }
 
 void gx_state_load_xf(GXState *g, u16 addr, const void *from, unsigned count)
 {
     u32 values[16];
-    if (count - 1u < 16u && XF_ONLY_PLACES(addr, count)) {
+    if (count - 1u < 16u && XF_MATRICES(addr, count)) {
         xf_places(g, addr, (const u8 *)from, count);
         return;
     }
@@ -196,25 +229,11 @@ void gx_state_load_xf(GXState *g, u16 addr, const void *from, unsigned count)
         return;                         /* a load has sixteen at most */
     if ((u32)addr + count <= XF_MEM_SIZE) {     /* the same again? Before anything is copied */
         const u32 *const have = g->xf.mem + addr;
-        const int post = addr >= XF_POSTMATRIX_BASE && (u32)addr + count <= XF_POSTMATRIX_BASE + XF_POSTMATRIX_SIZE;
         unsigned k = 0;
         while (k < count && have[k] == dol_be32((const u8 *)from + k * 4u))
             k++;
         if (k == count)
             return;
-        if (post || (u32)addr + count <= XF_POSMATRIX_SIZE) {
-            /* matrices for textures: only the picture's places hang on them, and each kind has a counter */
-            const u32 at = addr & 0xFFu, rows = (u32)addr + k;
-            const u64 dirty = (2ull << ((at + count - 1u) >> 2)) - (1ull << (at >> 2));
-            u32 *const to = g->xf.mem + addr;
-            g_xf_generation++;
-            if (post || (u32)addr + count > 120u) { g_xf_rest_generation++; g_xf_rest_last = rows; }
-            if (post) { g_xf_post_generation++; g->xf.mirror_dirty_post |= dirty; }
-            else g->xf.mirror_dirty_pos |= dirty;
-            for (; k < count; k++)
-                to[k] = dol_be32((const u8 *)from + k * 4u);
-            return;
-        }
     }
     for (unsigned k = 0; k < count; k++)
         values[k] = dol_be32((const u8 *)from + k * 4u);
@@ -376,7 +395,7 @@ void gx_state_load_index(GXState *g, u8 which, u16 index, u16 xf_addr, u8 count)
      * a skinned model loads a 12-word matrix this way per bone per draw. */
     host = (mem_valid_span(src) >= (u32)count * 4u) ? (const u8 *)mem_ptr(src)
                                                     : NULL;
-    if (host && count - 1u < 16u && XF_ONLY_PLACES(xf_addr, count)) {
+    if (host && count - 1u < 16u && XF_MATRICES(xf_addr, count)) {
         xf_places(g, xf_addr, host, count);
         return;
     }
@@ -465,6 +484,7 @@ void gx_state_load_cp(GXState *g, u8 reg, u32 value)
 }
 
 static u16 gx_guest_read16(u32 addr) { return mem_read16(addr); }
+static const u8 *gx_guest_span(u32 addr, u32 bytes) { return mem_valid_span(addr) >= bytes ? g_renderer_arena + mem_fold(addr) : NULL; }
 
 void gx_state_init(GXState *g, const GXBackend *backend)
 {
@@ -477,6 +497,7 @@ void gx_state_init(GXState *g, const GXBackend *backend)
      * to read guest memory and gx_state is the layer that legitimately has
      * one. */
     g->bp.read16 = gx_guest_read16;
+    g->bp.span = gx_guest_span;
     /* Everything is unmirrored at the start: the first draw uploads it all. */
     g->xf.mirror_dirty_pos  = ~0ull;
     g->xf.mirror_dirty_post = ~0ull;

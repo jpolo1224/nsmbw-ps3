@@ -488,6 +488,16 @@ void bp_write(BPState *bp, u8 reg, u32 value)
         /* bp.c models registers and deliberately does not reach into guest
          * memory; the embedder supplies the reader. */
         if (bp->read16) {
+            const u32 room = (u32)(sizeof bp->tlut_mem / sizeof bp->tlut_mem[0]), di0 = dst >> 1;
+            const u32 n = di0 >= room ? 0 : count < room - di0 ? count : room - di0;
+            const u8 *from = bp->span && n ? bp->span(bp->tlut_src, n * 2u) : NULL;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            if (from) {     /* most are the palette that is there already: looked at in one piece */
+                if (memcmp(bp->tlut_mem + di0, from, n * 2u)) { memcpy(bp->tlut_mem + di0, from, n * 2u); changed = 1; }
+            } else
+#else
+            (void)from;
+#endif
             for (i = 0; i < count; i++) {
                 u32 di = (dst >> 1) + i;
                 if (di >= (u32)(sizeof bp->tlut_mem /

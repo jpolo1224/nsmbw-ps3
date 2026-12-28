@@ -152,6 +152,7 @@ void gx_state_load_cp(GXState *g, u8 reg, u32 value);
 void gx_state_load_xf(GXState *g, u16 addr, const void *values, unsigned count);   /* words as the game wrote them, wherever they lie */
 void gx_state_load_bp(GXState *g, u8 reg, u32 value);
 void gx_state_load_index(GXState *g, u8 which, u16 index, u16 xf_addr, u8 count);
+const u8 *gx_state_load_rows(GXState *g, const u8 *p, const u8 *end);
 void gx_state_draw_run(GXState *g, unsigned vat, u32 cmd_addr, u32 cmd_bytes,
                        u32 prims, u32 verts, u32 nidx, u32 vertex_size);
 void gx_state_draw(GXState *g, GXPrimitive prim, unsigned vat,

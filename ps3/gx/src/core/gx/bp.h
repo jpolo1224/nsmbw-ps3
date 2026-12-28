@@ -297,6 +297,7 @@ typedef struct {
     u16 tlut_mem[0x4000];
     u32 tlut_src;               /* latched by BP 0x64, consumed by 0x65    */
     int tlut_loaded;            /* a palette has been copied in            */
+    const u8 *(*span)(u32 addr, u32 bytes);   /* the same memory where it lies, or NULL; may be NULL */
     u16 (*read16)(u32 addr);    /* supplied by the embedder; may be NULL   */
 
     u32 tev_last[2][8] __attribute__((aligned(8)));         /* what was last written to 0xE0..0xE7: registers, constants */
