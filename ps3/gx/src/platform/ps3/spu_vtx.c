@@ -273,31 +273,33 @@ u32 spu_vtx_passing(void)
 }
 
 /* Room for converted shapes that stay as they are from picture to picture
- * (gx_render.c: RunKept). Given back all at once; the RSX may still read what was given back, so what was free
- * already is handed out first, and only with `again` the room before it. */
+ * (gx_render.c: RunKept). Given back all at once, while the RSX may still read all of it: what was free already is
+ * handed out first, and only with `again` the rest, up to the top and then from the bottom. What was free already ends
+ * at s_keep_end, which is not the top once the room has gone round: behind it lie the shapes this lot began with. */
 static u8 *s_keep;
 static u32 s_keep_off, s_keep_bytes;
 u32 g_keep_used;
+static u32 s_keep_at, s_keep_end, s_keep_start;     /* the next free byte, where the free room ends, and where this lot began */
+static enum { KEEP_FREE, KEEP_TOP, KEEP_BOTTOM } s_keep_stage = KEEP_TOP;   /* s_keep_end is: the end of what was free, the top, s_keep_start */
 static void keep_init(void)
 {
     u32 mb;
     for (mb = 24; mb >= 2 && !s_keep; mb /= 2) {   /* a level of this game is 100,000 corners and more to a picture */
         s_keep = (u8 *)memalign(1024 * 1024, mb << 20);
         if (s_keep && gcmMapMainMemory(s_keep, mb << 20, &s_keep_off) != 0) { free(s_keep); s_keep = NULL; }
-        if (s_keep) s_keep_bytes = mb << 20;
+        if (s_keep) s_keep_end = s_keep_bytes = mb << 20;
     }
     LOG_INFO(LOG_CORE, "spu_vtx: %u MB for shapes that do not change", (unsigned)(s_keep_bytes >> 20));
 }
-static u32 s_keep_at, s_keep_end, s_keep_again;     /* the next free byte, where the free room ends, and what lies free before it */
 u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off_out, int again)
 {
     u8 *p;
     bytes = (bytes + 127u) & ~127u;
     if (!s_keep) return NULL;
-    if (!s_keep_end) s_keep_end = s_keep_bytes;
-    if (s_keep_at + bytes > s_keep_end) {
-        if (!again || bytes > s_keep_again) return NULL;
-        s_keep_at = 0; s_keep_end = s_keep_again; s_keep_again = 0;
+    while (s_keep_at + bytes > s_keep_end) {
+        if (!again || s_keep_stage == KEEP_BOTTOM) return NULL;
+        if (s_keep_stage == KEEP_FREE) { s_keep_end = s_keep_bytes; s_keep_stage = KEEP_TOP; }
+        else { s_keep_at = 0; s_keep_end = s_keep_start; s_keep_stage = KEEP_BOTTOM; }
     }
     p = s_keep + s_keep_at;
     *io_off_out = s_keep_off + s_keep_at;
@@ -305,7 +307,12 @@ u8 *spu_vtx_keep_alloc(u32 bytes, u32 *io_off_out, int again)
     g_keep_used += bytes;
     return p;
 }
-void spu_vtx_keep_reset(void) { g_keep_used = 0; s_keep_again = s_keep_at; s_keep_end = s_keep_bytes; }
+void spu_vtx_keep_reset(void)
+{
+    g_keep_used = 0;
+    s_keep_start = s_keep_at;
+    if (s_keep_stage == KEEP_BOTTOM) s_keep_stage = KEEP_FREE;
+}
 
 void spu_vtx_init(void)
 {
