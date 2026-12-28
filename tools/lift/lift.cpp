@@ -13,6 +13,7 @@
 #include "../ppu.h"
 #include "usual.h"
 #include "ahead.h"
+#include "soon.h"
 const std::map<uint32_t, std::vector<uint32_t>> OWN = {  // small functions written for the PS3 by hand: own.S
 #include "own.inc"
 };
@@ -37,6 +38,9 @@ bool Lift::load(const string& disc) {
     // what is asked for ahead: tools/lift/ahead.h, or for a test LIFT_AHEAD=<file with "place distance" lines>
     if (const char* name = getenv("LIFT_AHEAD")) { if (FILE* f = fopen(name, "r")) { char s[200]; unsigned p; int d; while (fgets(s, sizeof s, f)) if (sscanf(s, "%x %d", &p, &d) == 2) ahead[p].push_back(d); fclose(f); } }
     else for (auto& a : BY_DISTANCE) if (a.at) ahead[a.at].push_back(a.by);
+    // what is needed soon after a place: tools/lift/soon.h, or for a test LIFT_SOON=<file with "place what code|data" lines>
+    if (const char* name = getenv("LIFT_SOON")) { if (FILE* f = fopen(name, "r")) { char l[200], k[8]; unsigned p, a; while (fgets(l, sizeof l, f)) if (sscanf(l, "%x %x %7s", &p, &a, k) == 3) soon.insert({p, {a, k[0] == 'c'}}); fclose(f); } }
+    else { for (auto& a : game::SOON_CODE) if (a.at) soon.insert({a.at, {a.what, true}}); for (auto& a : game::SOON_DATA) if (a.at) soon.insert({a.at, {a.what, false}}); }
     // which pieces ran in recorded play: a bit for each instruction of the game's code, from tools/often.py
     if (FILE* f = fopen(getenv("LIFT_OFTEN") ? getenv("LIFT_OFTEN") : "tools/lift/often.bin", "rb")) { uint32_t a = 0x80004000u; for (int c; (c = fgetc(f)) != EOF; a += 32) for (int b = 0; b < 8; b++) if (c >> b & 1) often.insert(a + 4 * b); fclose(f); }
     return true;
@@ -337,9 +341,9 @@ void Lift::run() {
     // ---- second halves held in floats that nobody needs at the time, instead of in memory: a PS3 waits long for
     // something that was only just written. Only within a run of instructions without a jump.
     // LIFT_TRACE="<profiles>": the parts of the code that ran in those (tools/profile.py) write down where they are and which
-    // memory they touch, two million places from the beginning of a picture on at 0x93800000 (tools/cache.cpp reads them)
+    // memory they touch, two million places from the beginning of a picture on at game::RECORD (debug/touch.txt has them begin anew: ps3/src/runtime.cpp)
     std::vector<char> ran;
-    if (const char* list = getenv("LIFT_TRACE")) { ran.assign(0x1A000, 0); std::istringstream names(list); std::string one; while (names >> one) if (FILE* f = fopen(one.c_str(), "rb")) { uint8_t b[4]; if (fread(b, 1, 4, f) == 4) for (size_t n = 0; n < ran.size() && fread(b, 1, 4, f) == 4; n++) if (b[0] | b[1] | b[2] | b[3]) ran[n] = 1; fclose(f); } }
+    if (const char* list = getenv("LIFT_TRACE")) { ran.assign((game::IMAGE_END - 0x80004000u) / 64 + 1, 0); std::istringstream names(list); std::string one; while (names >> one) if (FILE* f = fopen(one.c_str(), "rb")) { uint8_t b[4]; if (fread(b, 1, 4, f) == 4) for (size_t n = 0; n < ran.size() && fread(b, 1, 4, f) == 4; n++) if (b[0] | b[1] | b[2] | b[3]) ran[n] = 1; fclose(f); } }
     const bool tracing = !ran.empty(), counting = tracing || getenv("LIFT_COUNT") != nullptr;
     int half[32]; u32 dirty = 0, busy = 0; fill(half, half + 32, -1);
     bool r2fifo = false, fifo_now = false; int fifo_at = 0;  // r2 holds the place in the graphics fifo, this much behind
@@ -471,6 +475,12 @@ void Lift::run() {
             h = waits.find(pc); if (h != waits.end()) { E(Df(32, 2, 13, ctx::HLE)); E(mts(2, 9)); E(Df(14, 2, 0, h->second)); E(0x4E800420); note("a loop that waits"); }
             h = soft.find(pc); if (h != soft.end()) { E(Df(32, 2, 13, ctx::PEND)); E(0x2C020000); E(0x41820000 | 20); E(Df(32, 2, 13, ctx::HLE)); E(mts(2, 9)); E(Df(14, 2, 0, h->second)); E(0x4E800420); note("our function, when something waits"); } }
 
+        // what is needed soon after this place and always lies where it lies (soon.h, found by tools/codeahead.cpp)
+        if (emit && ins[k].leader && !soon.empty()) for (auto e = soon.lower_bound(pc); e != soon.end() && e->first == pc; ++e) {
+            if (e->second.second) { if (at(e->second.first) < 0) continue; buf.push_back({Df(15, 2, 0, 0), e->second.first, 3}); buf.push_back({24u << 26 | 2u << 21 | 2u << 16, e->second.first, 4}); }
+            else { const int d = int(e->second.first - game::R13), hi = (d + 0x8000) >> 16; if (hi) { E(Df(15, 2, 13, hi)); E(Df(14, 2, 2, int(int16_t(d)))); } else E(Df(14, 2, 13, d)); }
+            E(31u << 26 | 2u << 11 | 278u << 1); note("asked for by place");
+        }
         if (emit) for (auto& h : game::AHEAD) if (h.at == pc) {
             // every step leaves the address whole: the registers may hold more than 32 bits
             need(h.reg); if (h.index) need(h.index); int d = h.offset;
@@ -881,7 +891,7 @@ void Lift::run() {
             const size_t line = (ins[k].at - 0x80004000u) >> 6;
             if (tracing && line < ran.size() && ran[line]) {
                 const int keep = ctx::BASE + 0x640, next = ctx::BASE + 0x650; auto o = [&](u32 w) { buf.push_back({w, 0, 0}); };
-                auto put = [&](u32 one, u32 two) { o(Df(62, 3, 13, keep)); o(one); if (two) o(two); o(Df(32, 2, 13, next)); o(Df(25, 2, 2, int(0x9380))); o(Df(36, 3, 2, 0)); o(Df(14, 2, 2, 4)); o(21u << 26 | 2u << 21 | 3u << 16 | 8u << 11 | 29u << 6 | 29u << 1); o(31u << 26 | 2u << 21 | 3u << 16 | 2u << 11 | 40u << 1); o(21u << 26 | 2u << 21 | 2u << 16 | 9u << 6 | 29u << 1); o(Df(36, 2, 13, next)); o(Df(58, 3, 13, keep)); };
+                auto put = [&](u32 one, u32 two) { o(Df(62, 3, 13, keep)); o(one); if (two) o(two); o(Df(32, 2, 13, next)); o(Df(25, 2, 2, int(game::RECORD >> 16))); o(Df(36, 3, 2, 0)); o(Df(14, 2, 2, 4)); o(21u << 26 | 2u << 21 | 3u << 16 | 8u << 11 | 29u << 6 | 29u << 1); o(31u << 26 | 2u << 21 | 3u << 16 | 2u << 11 | 40u << 1); o(21u << 26 | 2u << 21 | 2u << 16 | 9u << 6 | 29u << 1); o(Df(36, 2, 13, next)); o(Df(58, 3, 13, keep)); };
                 if (ins[k].at == game::PICTURE_BEGINS) { o(Df(14, 2, 0, 0)); o(Df(36, 2, 13, next)); }
                 if (ins[k].leader) { const u32 a = ins[k].at & 0x7FFFFFFFu; put(Df(15, 3, 0, int(a >> 16)), Df(24, 3, 3, int(a & 0xFFFF))); }
                 const bool pairs = i.op == 56 || i.op == 57 || i.op == 60 || i.op == 61, two = i.op == 31 && touches(i.x);
@@ -894,8 +904,8 @@ void Lift::run() {
                 int n = 1; while (k + n < N && !ins[k + n].leader && n < 4000) n++;
                 add(0, n);
                 // and where: one number for every 64 bytes of the game's code (ps3/src/runtime.cpp writes them to a file)
-                if (ins[k].at < 0x80663000u) {
-                    const u32 to = 0x81890000u + ((ins[k].at - 0x80004000u) >> 6) * 4; const int lo = int16_t(to), hi = int((to - u32(lo)) >> 16), keep = ctx::BASE + 0x640;
+                {
+                    const u32 to = game::RECORD + 0x810000u + ((ins[k].at - 0x80004000u) >> 6) * 4; const int lo = int16_t(to), hi = int((to - u32(lo)) >> 16), keep = ctx::BASE + 0x640;
                     buf.push_back({Df(62, 3, 13, keep), 0, 0}); buf.push_back({Df(14, 3, 0, 0), 0, 0}); buf.push_back({Df(25, 3, 3, hi), 0, 0});
                     buf.push_back({Df(32, 2, 3, lo), 0, 0}); buf.push_back({Df(14, 2, 2, n), 0, 0}); buf.push_back({Df(36, 2, 3, lo), 0, 0}); buf.push_back({Df(58, 3, 13, keep), 0, 0});
                 }
@@ -905,7 +915,7 @@ void Lift::run() {
             if (tracing) {      // what is asked for ahead of time is written down as well, with the two highest bits turned round
                 std::vector<Op> with; auto o = [&](u32 w) { with.push_back({w, 0, 0}); }; const int keep = ctx::BASE + 0x640, next = ctx::BASE + 0x650, keep2 = ctx::BASE + 0x658;
                 for (auto& m : made) { if (m.kind || m.w != (31u << 26 | 2u << 11 | 278u << 1)) { with.push_back(m); continue; }
-                    o(Df(62, 2, 13, keep2)); o(Df(62, 3, 13, keep)); o(Df(27, 2, 3, int(0xC000))); o(Df(32, 2, 13, next)); o(Df(25, 2, 2, int(0x9380))); o(Df(36, 3, 2, 0)); o(Df(14, 2, 2, 4)); o(21u << 26 | 2u << 21 | 3u << 16 | 8u << 11 | 29u << 6 | 29u << 1); o(31u << 26 | 2u << 21 | 3u << 16 | 2u << 11 | 40u << 1); o(21u << 26 | 2u << 21 | 2u << 16 | 9u << 6 | 29u << 1); o(Df(36, 2, 13, next)); o(Df(58, 3, 13, keep)); o(Df(58, 2, 13, keep2)); }
+                    o(Df(62, 2, 13, keep2)); o(Df(62, 3, 13, keep)); o(Df(27, 2, 3, int(0xC000))); o(Df(32, 2, 13, next)); o(Df(25, 2, 2, int(game::RECORD >> 16))); o(Df(36, 3, 2, 0)); o(Df(14, 2, 2, 4)); o(21u << 26 | 2u << 21 | 3u << 16 | 8u << 11 | 29u << 6 | 29u << 1); o(31u << 26 | 2u << 21 | 3u << 16 | 2u << 11 | 40u << 1); o(21u << 26 | 2u << 21 | 2u << 16 | 9u << 6 | 29u << 1); o(Df(36, 2, 13, next)); o(Df(58, 3, 13, keep)); o(Df(58, 2, 13, keep2)); }
                 made = std::move(with);
             }
             const size_t jump = (waits.count(ins[k].at) || (hle.count(ins[k].at) && !fast.count(ins[k].at))) && made.size() >= 4 ? 4 : 0;
@@ -922,7 +932,7 @@ void Lift::run() {
         // what an instruction does to "r2 holds what the memory holds": 1 it does from here on, 0 no longer, -1 as before
         auto does = [&](const Op& o) { const D q(o.w); const u32 h = o.w >> 26;
             if (!o.kind && (o.w == (LOAD | slot) || o.w == (STORE | slot))) return 1;
-            if (o.kind) return o.w & 1 ? 0 : -1;
+            if (o.kind) return o.kind >= 3 || o.w & 1 ? 0 : -1;
             if (h == 16 || h == 18 || h == 3 || h == 2 || h == 17 || (h == 31 && (q.x == 4 || q.x == 68))) return 0;
             if (h == 19) return (q.x == 16 || q.x == 528) && o.w & 1 ? 0 : -1;
             if (h == 59 || h == 63 || h == 4) return -1;
@@ -1006,6 +1016,7 @@ void Lift::run() {
             for (int q = 0; q < n.n; q++) {
                 const Op& o = ops[n.first + q]; const u32 here = u32(out.size()) * 4; const int of = by[n.first + q];
                 if (!o.kind) put(o.w, of);
+                else if (o.kind >= 3) { const u32 a = CODE_AT + ins[at(o.to)].host; put(o.w | (o.kind == 3 ? a >> 16 : a & 0xFFFF), of); }
                 else if (o.kind == 1) put(o.w | (ins[at(o.to)].host - here & 0x03FFFFFCu), of);
                 else if (!n.wide) { put(o.w | ((far[n.first + q] ? stubAt[n.first + q] : ins[at(o.to)].host) - here & 0xFFFCu), of); if (far[n.first + q]) count["branch by way of a jump"]++; }
                 else { put((o.w & ~1u) | 8, of); put(0x48000008, of); put(0x48000000u | (o.w & 1) | (ins[at(o.to)].host - (here + 8) & 0x03FFFFFCu), of); count["far branch"]++; }

@@ -37,6 +37,7 @@ int main(int c, char** v) {
     l.run();
     printf("%zu places our code names\n", ours.size());
     { FILE* f = fopen((std::string(v[2]) + "/inside.txt").c_str(), "w"); for (uint32_t a : inside) if (!l.entries.count(a)) fprintf(f, "%08X\n", a); fclose(f); }
+    if (const char* to = getenv("LIFT_IMAGE")) { FILE* f = fopen(to, "wb"); if (f) { fwrite(l.mem.data(), 1, l.mem.size(), f); fclose(f); } }  // all in its place, for reading
     printf("%zu instructions, %.2f MB -> %zu, %.2f MB (x%.3f); %zu entries, %zu traps, %zu special registers\n", l.ins.size(), l.ins.size() * 4 / 1e6, l.out.size(), l.out.size() * 4 / 1e6, double(l.out.size()) / l.ins.size(), l.entries.size(), l.traps.size(), l.spr.size());
     for (auto& e : l.count) printf("%8d %s\n", e.second, e.first.c_str());
     for (auto& e : l.odd) { printf("%s:", e.first.c_str()); for (size_t i = 0; i < e.second.size() && i < 8; i++) printf(" %08X", e.second[i]); puts(""); }

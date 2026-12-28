@@ -12,6 +12,7 @@
 constexpr uint32_t packed_fixed[8] = {0, ~0u, 0x00040004u, 0x00050005u, 0x00060006u, 0x00070007u, 0x05070507u, 0x08070807u};  // ~0: not known everywhere
 
 // The block the game's code and ours share. It lies at the far end of the main thread's stack, in reach of r13.
+constexpr uint32_t CODE_AT = 0x10280u;        // where the game's code begins in our program (tools/link.sh looks whether it does)
 namespace ctx {
 constexpr uint32_t AT = 0x8042FD00u, SIZE = 0xD00;
 constexpr int BASE = int(AT - game::R13);
@@ -33,9 +34,10 @@ struct Lift {
     std::map<uint32_t, int> waits;            // places of a loop where our code is called first
     std::map<uint32_t, int> soft;             // of these, the ones called only when something waits
     std::map<uint32_t, int> hle;              // our own functions, by the game's address
-    struct Op { uint32_t w; uint32_t to; uint8_t kind; };  // kind 0: as it is, 1: b/bl, 2: bc
+    struct Op { uint32_t w; uint32_t to; uint8_t kind; };  // kind 0: as it is, 1: b/bl, 2: bc, 3 and 4: the upper and lower half of where the code for .to lies
     struct Ins { uint32_t at, w; uint32_t first; uint16_t n; bool leader, wide; uint32_t host; };
     std::vector<Ins> ins; std::vector<Op> ops; std::vector<uint32_t> out;
+    std::multimap<uint32_t, std::pair<uint32_t, bool>> soon;      // places that ask for a piece of code (true) or for something at a fixed address
     std::map<uint32_t, std::vector<int>> ahead;   // loads that ask for something else as well, so and so far from what they load
     std::set<uint32_t> often;                 // where pieces begin that ran in recorded play: they stand together, all others behind them
     std::vector<char> whole;                  // per instruction of the game: ours has done it and all before it, and nothing that comes later (order.cpp)

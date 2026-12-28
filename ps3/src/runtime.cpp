@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ppu-lv2.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -50,7 +52,9 @@ void ps3_log(const char* f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f
 }
 
 // ---- memory: MEM1 at 0x80000000 and MEM2 at 0x90000000, where the game's code expects them
+static bool s_record;
 bool ps3_map_memory() {
+    struct stat st;
     auto share = [](uint32_t where, uint32_t size) {
         uint32_t id = 0;
         { lv2syscall4(332, 0xFFFF000000000000ull, size, 0x400, uint64_t(uintptr_t(&id))); if (int32_t(p1)) { ps3_log("[ps3] no memory (%u KB): %x\n", size >> 10, uint32_t(p1)); return false; } }
@@ -61,7 +65,20 @@ bool ps3_map_memory() {
     uint32_t got = 0;
     // 512 MB of addresses that start at a multiple of 2 GB: only 0x80000000 fits
     { lv2syscall4(330, 0x20000000, 0x400 | 0xF, 0x80000000u, uint64_t(uintptr_t(&got))); if (int32_t(p1) || got != 0x80000000u) { ps3_log("[ps3] no addresses at 0x80000000: %x, got %x\n", uint32_t(p1), got); return false; } }
-    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(0x9C000000u, 6u << 20);  // the last: gx_front.cpp
+    return share(0x80000000u, Memory::kMem1Size) && share(0x90000000u, Memory::kMem2Size) && share(0x9C000000u, 6u << 20)   // the last: gx_front.cpp
+        && (!(s_record = !stat(PS3_USRDIR "/debug/record.txt", &st)) || share(game::RECORD, game::RECORD_SIZE));
+}
+
+// Only with debug/record.txt and a program made for it (tools/lift). debug/touch.txt: from now on, two million places in the game's
+// code and memory go to debug/touch.bin. Otherwise how often each part of the code ran, for tools/profile.py.
+void ps3_record(double pictures) {
+    if (!s_record || pictures <= 0) return;
+    static bool touch = false; uint32_t& next = at<uint32_t>(game::SDA + 0x680u + 0x650u);
+    if (touch && next >= 0x7FFFF8) { touch = false; if (FILE* f = std::fopen(PS3_USRDIR "/debug/touch.bin", "wb")) { std::fwrite(&at<uint8_t>(game::RECORD), 1, 8u << 20, f); std::fwrite(&next, 4, 1, f); std::fclose(f); } ps3_log("[record] what was touched is written down\n"); }
+    if (!touch && !std::remove(PS3_USRDIR "/debug/touch.txt")) { for (int i = 0; i < 100; i++) { next = 0; usleep(30); if (next < 0x400000) break; } touch = true; }  // the game may be about to write the old one back
+    const uint32_t counts = game::RECORD + 0x810000u, size = (game::IMAGE_END - 0x80004000u) / 64 * 4; bool any = false; for (uint32_t i = 0; i < size && !any; i += 4) any = at<uint32_t>(counts + i) != 0;
+    static unsigned part; char name[96]; if (!any) return; snprintf(name, sizeof name, PS3_USRDIR "/debug/profile-%u.bin", part++ % 40);
+    if (FILE* f = std::fopen(name, "wb")) { const float n = float(pictures); std::fwrite(&n, 4, 1, f); std::fwrite(&at<uint8_t>(counts), 1, size, f); std::fclose(f); std::memset(&at<uint8_t>(counts), 0, size); ps3_log("[record] profile %u\n", (part - 1) % 40); }
 }
 
 // The word at every place the game's code can jump to holds where that code went.

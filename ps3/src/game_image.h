@@ -18,6 +18,9 @@ constexpr uint32_t POINTERS_END = 0x80430000u;  // up to here main.dol's data; t
 constexpr Range START_TABLE = {0x80006618u, 0x800066C0u};
 // The Wii's processor can turn part of its cache into 16 KB of memory at 0xE0000000. On a PS3 that address is taken, so
 // it is ordinary memory (at the end of MEM2, which a Wii keeps for its system software) and the functions that use it get that address.
+// For the programs that count and record (tools/lift: LIFT_COUNT, LIFT_TRACE), there only with debug/record.txt: 8 MB for what is
+// touched, and 64 KB behind them a number for every 64 bytes of the game's code
+constexpr uint32_t RECORD = 0x9D000000u, RECORD_SIZE = 9u << 20;
 constexpr uint32_t LOCKED_CACHE = 0x93FF0000u, WII_LOCKED_CACHE = 0xE0000000u;
 constexpr Range LOCKED_CACHE_USERS[] = {{0x801AC5D0u, 0x801AC710u}, {0x80250230u, 0x80250D00u}, {0x8025A520u, 0x8025A780u}};
 // The game wipes the unused part of its main stack when it sets up threads. What our code and the game's share lies at the

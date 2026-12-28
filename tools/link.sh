@@ -16,7 +16,9 @@ LIBS="-lstdc++ -lc -lm -lrt -lrsx -lgcm_sys -lio -laudio -lnetctl -lnet -lsysmod
 # The toolkit's glob() setup asks for memory, and has the same turn as the C library's lock setup, which has to come first
 ( cd "$O" && "$B-ar" x "$L/librt.a" globfile.o && "$B-objcopy" --rename-section .ctors.65430=.ctors.65000 globfile.o && mv globfile.o o/ )
 SPRX=; [ -f "$L/lv2-sprx.o" ] && SPRX=$L/lv2-sprx.o
-link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename --wrap=__librt_readdir_r --wrap=_ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsERSt10error_code -T "$L/lv2.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
+# The game's code comes first: it then lies at the same address in every build, and an emulator keeps what it compiled of it
+sed 's/\*(\.text \.stub \.text\.\* \.gnu\.linkonce\.t\.\*)/KEEP (*(.text.game)) &/' "$L/lv2.ld" > "$O/game.ld"; grep -q 'KEEP (\*(.text.game))' "$O/game.ld"
+link() { "$B-ld" --no-demangle --eh-frame-hdr --wrap=fopen --wrap=rename --wrap=__librt_readdir_r --wrap=_ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsERSt10error_code -T "$O/game.ld" -Map "$O/nsmbw.map" -o "$R/out/nsmbw.elf" "$L/lv2-crti.o" "$L/crtbegin.o" "$L/lv2-crt0.o" "$O"/o/*.o "$R/out/game/game.o" $1 -L"$L" \
   --start-group $LIBS --end-group "$L/crtend.o" "$L/lv2-crtn.o" $SPRX > "$O/link.log" 2>&1; }
 problems() { grep -oE "undefined reference to .*|cannot find .*|relocation truncated.*|multiple definition of [^;]*" "$O/link.log" | sort | uniq -c | sort -rn || true; }
 link || true
@@ -55,6 +57,7 @@ problems | tee "$O/left.txt" | head -20
 [ -s "$O/left.txt" ] && exit 1
 tail -3 "$O/link.log"
 "$B-size" "$R/out/nsmbw.elf"
+grep -qE "0x0*10280 +ps3_game_code" "$O/nsmbw.map" || { echo "the game's code lies elsewhere than CODE_AT in tools/lift/lift.h says"; exit 1; }
 python3 -I "$R/tools/ctors.py" "$R/out/nsmbw.elf"
 "$B-objcopy" --strip-debug "$R/out/nsmbw.elf" "$O/small.elf"
 python3 -I "$R/tools/finish.py" "$O/small.elf" "$R/out/game/tables.bin" "$R/out/EBOOT.BIN"
