@@ -266,6 +266,23 @@ static u8 *arena_alloc(u32 bytes, u32 *io_off_out)
     return s_arena + phys;
 }
 
+/* The same, and when this picture alone has filled the room: the RSX draws what it was given so far, and all of it is free
+ * again. That is a few milliseconds in a rare picture. Converted by the main processor instead, a scene took forty, and
+ * squares that each have a colour or matrix of their own had no other way and were left out, the one that puts the whole
+ * picture back on the screen among them: that picture was black.
+ * Not between the two halves of one shape: its first half would be free as well. Ends an open batch. */
+u32 g_spu_room_made;
+static u8 *arena_alloc_sure(u32 bytes, u32 *io_off_out)
+{
+    extern int rsx_wait_idle(void);
+    u8 *p = arena_alloc(bytes, io_off_out);
+    if (p || !s_on || bytes > SPU_ARENA_BYTES || !rsx_wait_idle()) return p;
+    s_mark_tail = s_mark_head;
+    s_vtail = s_vhead;
+    g_spu_room_made++;
+    return arena_alloc(bytes, io_off_out);
+}
+
 /* What this picture has taken of the passing room so far. */
 u32 spu_vtx_passing(void)
 {
@@ -506,6 +523,11 @@ u8 *spu_vtx_reserve(u32 count, u32 *io_off_out)
      * SPU rounds its put to 16 bytes to match (spu/vtx_spu.c). */
     u32 bytes = ((count + 1u) & ~1u) * SPU_RV_BYTES;
     return arena_alloc(bytes, io_off_out);
+}
+
+u8 *spu_vtx_reserve_sure(u32 count, u32 *io_off_out)
+{
+    return arena_alloc_sure(((count + 1u) & ~1u) * SPU_RV_BYTES, io_off_out);
 }
 
 /* Room for a run's triangle list, in the same arena so the RSX reads it from
