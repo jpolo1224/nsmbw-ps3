@@ -4,6 +4,10 @@
   The whole Mushroom Kingdom at up to 60 FPS, for one to four players
 </p>
 
+<p align="center">
+  <a href="https://discord.gg/RJD3N5F3x9"><b>Join our Discord</b></a> for help, news and feedback
+</p>
+
 This is [NSMBWiicompiled](https://github.com/ral1009/NSMBWiicompiled), the PC version of New Super Mario Bros. Wii, running natively on the PlayStation 3.
 
 ## Features
