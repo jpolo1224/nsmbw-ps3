@@ -425,6 +425,16 @@ static void emit_low8(FPEmitter *e, unsigned reg, unsigned mask)
     fp_emit(e, FP_OP_ADD, reg, mask, FP_PREC_FP32, 0, fp_temp(reg), fp_imm(-h, -h, -h, -h), fp_none());
 }
 
+/* An operand's red for all four. Not fp_swizzle(s, 0, 0, 0, 0): that takes the
+ * register's red whatever the operand picks. Another game's moving electric fences
+ * compare the alpha of c1 with a mask that slides along the rail, and with its
+ * red, which is always 255, the gaps to walk through were gone. */
+static FPSrc red_of(FPSrc s)
+{
+    const unsigned x = s.word >> FP_REG_SWZ_X_SHIFT & 3u;
+    return fp_swizzle(s, x, x, x, x);
+}
+
 /* TEV COMPARE MODE.
  *
  * When bias == 3 the stage is not an arithmetic combine at all, and the `op`
@@ -458,7 +468,7 @@ static void emit_compare(FPEmitter *e, unsigned dst, unsigned mask,
     } else if (cmp_mode == 0u) {
         /* R8: one decision from the red channel, broadcast. */
         emit_op(e, cmpop, TEV_REG_TMP0, FP_MASK_ALL, prec, 0,
-                fp_swizzle(a, 0, 0, 0, 0), fp_swizzle(b, 0, 0, 0, 0),
+                red_of(a), red_of(b),
                 fp_none());
     } else {
         /* GR16 / BGR24: one decision from a weighted sum, broadcast. The
@@ -1391,9 +1401,12 @@ int tev_generate(const BPState *bp, FPEmitter *e, TevProgramInfo *info)
                       (int)BITS(cc, TEV_CC_CLAMP_SHIFT, 1));
 
         /* Alpha: .w only, and its own independent operand encoding. */
+        const int by_color = BITS(ac, TEV_AC_BIAS_SHIFT, 2) == TEV_BIAS_COMPARE && BITS(ac, TEV_AC_SCALE_SHIFT, 2) != 3u;   /* R8, GR16 and BGR24 compare the colour's inputs */
         emit_combiner(e, dest_reg(BITS(ac, TEV_AC_DEST_SHIFT, 2)), FP_MASK_W,
-                      alpha_arg8(BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
-                      alpha_arg8(BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
+                      by_color ? color_arg8(BITS(cc, TEV_CC_A_SHIFT, TEV_CC_ARG_BITS), &src, bp, held)
+                               : alpha_arg8(BITS(ac, TEV_AC_A_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
+                      by_color ? color_arg8(BITS(cc, TEV_CC_B_SHIFT, TEV_CC_ARG_BITS), &src, bp, held)
+                               : alpha_arg8(BITS(ac, TEV_AC_B_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
                       alpha_arg8(BITS(ac, TEV_AC_C_SHIFT, TEV_AC_ARG_BITS), &src, bp, held),
                       alpha_arg(BITS(ac, TEV_AC_D_SHIFT, TEV_AC_ARG_BITS), &src),
                       BITS(ac, TEV_AC_BIAS_SHIFT, 2),
