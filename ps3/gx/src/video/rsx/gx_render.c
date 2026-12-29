@@ -5555,9 +5555,24 @@ static void kept_forget(void)
  * picture of the next level, which needs all of it at once. */
 static u32 s_kept_live, s_kept_idle;        /* corners drawn from the store this picture; pictures in a row with few */
 int g_kept_forget;                          /* debug/forget.txt: now, whatever is drawn */
+/* A scene that finds the store full of another one's shapes is converted anew for every picture, and past the passing
+ * room it falls to the main processor. Then the store is begun again at once: 900 pictures are minutes at the speed that
+ * is left. If that comes round again soon the scene is larger than the store, and each time it waits twice as long. */
+#define KEPT_SHORT 40000u                   /* corners a picture */
+static u32 s_kept_short, s_kept_gap = 30u;  /* corners without room this picture; pictures from one beginning to the next */
+static int kept_too_short(void)
+{
+    const u32 since = s_tex_frame - s_kept_reset;
+    const int is = s_kept_short > KEPT_SHORT;
+    s_kept_short = 0;
+    if (!is || s_kept_waiting || since < s_kept_gap) return 0;
+    s_kept_gap = since >= s_kept_gap * 2u ? 30u : s_kept_gap < 450u ? s_kept_gap * 2u : 900u;
+    return 1;
+}
 static void kept_picture(void)
 {
     extern u32 g_keep_used;
+    if (kept_too_short()) { s_kept_idle = s_kept_live = 0; kept_forget(); return; }
     s_kept_idle = g_keep_used > 6u << 20 && s_kept_live < g_keep_used / (SPU_RV_BYTES * 12u) ? s_kept_idle + 1u : 0u;
     s_kept_live = 0;
     if (g_kept_forget && !s_kept_waiting) { g_kept_forget = 0; kept_forget(); return; }
@@ -5578,6 +5593,7 @@ static int kept_room(RunKept *e, u32 vtot, u32 itot)
     e->idx = e->dst ? spu_vtx_keep_alloc(itot * 2u + 16u, &e->idx_off, !s_kept_waiting) : NULL;
     if (e->idx) { e->room_v = vtot; e->room_i = itot; return 1; }
     e->dst = NULL;
+    s_kept_short += vtot;
     if (s_kept_waiting) return 0;
     e->retry = s_tex_frame + 60u;
     if (s_tex_frame - s_kept_reset > 900u) {    /* a new place: begin again */
