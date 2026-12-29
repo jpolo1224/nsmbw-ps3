@@ -103,12 +103,13 @@ uint64_t room() {
     lv2syscall3(840, (u64)(uintptr_t)"/dev_hdd0", (u64)(uintptr_t)&all, (u64)(uintptr_t)&ours);
     return p1 ? 0 : ours;
 }
-bool enough(uint64_t bytes) {
-    if (room() >= bytes + (64ull << 20)) return true;
+bool fits(uint64_t bytes) { return room() >= bytes + (64ull << 20); }
+bool tooLittle(uint64_t bytes) {
     char say[160]; snprintf(say, sizeof say, "There is not enough free space on the console. This needs %u MB.", unsigned((bytes >> 20) + 64));
     ask(say, false);
     return false;
 }
+bool enough(uint64_t bytes) { return fits(bytes) || tooLittle(bytes); }
 constexpr size_t PIECE = 1 << 20;
 bool copy(const File& from, const std::string& to, char* piece, Bar& bar) {
     FILE *in = fopen(from.path.c_str(), "rb"), *out = fopen(to.c_str(), "wb");
@@ -141,17 +142,19 @@ bool copyGame(const std::string& from) {
     std::vector<std::string> folders; std::vector<File> files; uint64_t bytes = 0;
     list(from, "/sys", folders, files, bytes); list(from, "/files", folders, files, bytes);
     ps3_log("[import] the game's files are on USB: %u, %u MB\n", unsigned(files.size()), unsigned(bytes >> 20));
-    if (!enough(bytes)) return false;
     const std::string to = DISC ".part";  // takes its name when all of it is there
-    mkdir(to.c_str(), 0777);
-    for (const std::string& f : folders) mkdir((to + f).c_str(), 0777);
     char* piece = static_cast<char*>(memalign(128, PIECE));
-    bool ok = piece != nullptr;
+    bool ok = piece != nullptr, space = true;
     {
+        // The bar comes first: how much room there is can take long to find out.
         Bar bar("Copying the game to the console. This is only done once.\nLeave the USB drive plugged in.", bytes);
-        for (const File& f : files) if (!(ok = ok && copy({from + f.path, f.size}, to + f.path, piece, bar))) { ps3_log("[import] stopped at %s\n", f.path.c_str()); break; }
+        if (screen()) settle();
+        space = fits(bytes); ok = ok && space;
+        if (space) { mkdir(to.c_str(), 0777); for (const std::string& f : folders) mkdir((to + f).c_str(), 0777); }
+        if (ok) for (const File& f : files) if (!(ok = copy({from + f.path, f.size}, to + f.path, piece, bar))) { ps3_log("[import] stopped at %s\n", f.path.c_str()); break; }
     }
     free(piece);
+    if (!space) return tooLittle(bytes);
     if (ok && isFolder(DISC)) rename(DISC, (DISC ".old" + std::to_string(unsigned(room() >> 20))).c_str());  // not a game that can be played
     ok = ok && !rename(to.c_str(), DISC);
     ps3_log("[import] the game %s\n", ok ? "was copied" : "could not be copied");
