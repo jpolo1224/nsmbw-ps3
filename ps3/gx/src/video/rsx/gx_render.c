@@ -5896,7 +5896,11 @@ static void on_draw_run(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
         run_singly(ctx, g, vat, cmd_addr, cmd_bytes, vsize);
         return;
     }
-    if (keyn == 0) {
+    /* Only the textures in use count. Bodies made for a light map name its
+     * matrix in every corner also when they are drawn without it. */
+    const u32 made = g->xf.num_texgens > g->bp.genmode.num_texgens ? g->xf.num_texgens : g->bp.genmode.num_texgens;
+    const u32 used = made >= 8u ? 0xFFu : (1u << made) - 1u;
+    if (((lo >> 1) & used) == 0) {
         run_issue(ctx, g, vat, cmd_addr, cmd_bytes, prims, verts, nidx, vsize);
         return;
     }
@@ -5912,9 +5916,9 @@ static void on_draw_run(void *ctx, const GXState *g, unsigned vat, u32 cmd_addr,
     for (k = 0, n = 0; k < 8u; k++)
         if (lo >> (1 + k) & 1u) {
             const unsigned row = (g->xf.mem[0x1040 + k] >> 7) & 0x1Fu;
-            rel[n++] = skip && row <= 1u;
+            rel[n++] = !(used >> k & 1u) ? 2u : skip && row <= 1u;
         }
-#define RUN_KEY(at, k) (u8)(mem_read8((at) + 3u + skip + (k)) - (rel[k] ? mem_read8((at) + 3u) : 0u))
+#define RUN_KEY(at, k) (rel[k] == 2u ? (u8)0 : (u8)(mem_read8((at) + 3u + skip + (k)) - (rel[k] ? mem_read8((at) + 3u) : 0u)))
     for (k = 0; k < keyn; k++)
         key[k] = RUN_KEY(cmd_addr + pos, k);
     seg_pos = pos; seg_prims = 0; seg_verts = 0; seg_nidx = 0;
