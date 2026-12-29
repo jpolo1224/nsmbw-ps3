@@ -3,7 +3,7 @@
 #include <cstdint>
 namespace controls {
 enum Button { CROSS, CIRCLE, SQUARE, TRIANGLE, L1, R1, L2, R2, BUTTONS };
-enum Action { JUMP, RUN, SPIN, BUBBLE, NOTHING, ACTIONS };
+enum Action { JUMP, RUN, SPIN, BUBBLE, NOTHING, TILT_LEFT, TILT_RIGHT, ACTIONS };
 enum { PLAYERS = 4, TILTS = 4, SHAKES = 4 };  // off, low, medium, high
 int action(int player, int button);
 void setAction(int player, int button, int action);

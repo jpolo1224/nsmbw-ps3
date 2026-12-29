@@ -21,6 +21,7 @@ enum { PADS = 7 };
 struct Pad { bool here; padData data; float roll; bool motion; float force; bool still; int shaken; } s_pad[PADS];  // roll: how far it leans to the right, -1 to 1; force: what it feels beyond its own weight, in g; shaken: pictures a shake still counts for
 int s_player[PADS], s_players;  // which controller each player holds
 bool s_started;
+float s_lean[controls::PLAYERS];  // the tilt from buttons set to it, -1 to 1: it grows while one is held, so that a platform can be steered
 uint32_t s_held, s_presses; bool s_blocked;  // for the port's menu; blocked: until the button that closed it is let go
 
 struct Player { uint8_t action[controls::BUTTONS]; uint8_t tilt; uint8_t shake = 0; };
@@ -42,6 +43,13 @@ void readSet() {
 }
 constexpr float SHAKE_FORCE[controls::SHAKES] = {0, 1.6f, 1.1f, 0.7f};  // in g
 constexpr int SHAKE_PICTURES = 8;
+uint32_t buttons(const padData& d) {  // a bit for each controls::Button that is down
+    if (d.len <= 0) return 0;
+    const bool down[controls::BUTTONS] = {d.BTN_CROSS != 0, d.BTN_CIRCLE != 0, d.BTN_SQUARE != 0, d.BTN_TRIANGLE != 0, d.BTN_L1 != 0, d.BTN_R1 != 0, d.BTN_L2 != 0, d.BTN_R2 != 0};
+    uint32_t bits = 0;
+    for (int i = 0; i < controls::BUTTONS; i++) bits |= uint32_t(down[i]) << i;
+    return bits;
+}
 int stick(unsigned v) { return int(v & 255) - 128; }
 void menuButtons() {
     namespace menu = controls;  // by name: this file has directions of its own, those of the remote
@@ -117,6 +125,12 @@ void update() {
         if (!p.motion || need <= 0 || taken) { p.shaken = 0; p.still = false; continue; }
         if (p.force < need * 0.4f) p.still = true;          // one shake counts once: it has to calm down in between
         else if (p.force > need && p.still && !p.shaken) { p.still = false; p.shaken = SHAKE_PICTURES; }
+    }
+    for (int i = 0; i < controls::PLAYERS; i++) {
+        const uint32_t down = i < n ? buttons(s_pad[s_player[i]].data) : 0; int to = 0;
+        for (int b = 0; b < controls::BUTTONS; b++) if (down >> b & 1) to += s_set[i].action[b] == controls::TILT_RIGHT ? 1 : s_set[i].action[b] == controls::TILT_LEFT ? -1 : 0;
+        const float want = to > 0 ? 1.0f : to < 0 ? -1.0f : 0.0f, step = 0.08f, by = want - s_lean[i];
+        s_lean[i] = by > step ? s_lean[i] + step : by < -step ? s_lean[i] - step : want;
     }
     menuButtons();
     rumble(taken);
@@ -204,9 +218,9 @@ extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
     if (d->BTN_START) w |= PLUS;
     if (d->BTN_SELECT) w |= MINUS;
     if (at == COURSE) {  // as the player has set them
-        const bool down[controls::BUTTONS] = {d->BTN_CROSS != 0, d->BTN_CIRCLE != 0, d->BTN_SQUARE != 0, d->BTN_TRIANGLE != 0, d->BTN_L1 != 0, d->BTN_R1 != 0, d->BTN_L2 != 0, d->BTN_R2 != 0};
-        static constexpr uint32_t does[controls::ACTIONS] = {TWO, ONE, SHAKE, A, 0};
-        for (int i = 0; i < controls::BUTTONS; i++) if (down[i]) w |= does[controls::action(int(player), i)];
+        const uint32_t down = buttons(*d);
+        static constexpr uint32_t does[controls::ACTIONS] = {TWO, ONE, SHAKE, A, 0, 0, 0};
+        for (int i = 0; i < controls::BUTTONS; i++) if (down >> i & 1) w |= does[controls::action(int(player), i)];
         if (s_pad[s_player[player]].shaken > SHAKE_PICTURES / 2) w |= SHAKE;  // held for a moment, then let go, like a button
         return w;
     }
@@ -218,12 +232,13 @@ extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
     }
     return w;
 }
-// Tilting the remote: the controller itself or, while it is pushed, the right stick; only in a course
+// Tilting the remote: the controller itself or, while it is pushed, the right stick, or buttons that are set to it; only in a course
 extern "C" float NsmbwControlsReadTilt(uint32_t player) {
     const padData* d = held(player);
     if (!d || s_blocked || overlay_menu_open() || place() != COURSE) return 0.0f;
     const int x = stick(d->ANA_R_H), past = x > 32 ? x - 32 : x < -32 ? x + 32 : 0;
     if (past) return past > 95 ? 1.0f : past < -95 ? -1.0f : past / 95.0f;
+    if (player < uint32_t(controls::PLAYERS) && s_lean[player] != 0.0f) return s_lean[player];
     const float roll = s_pad[s_player[player]].roll, lean = roll > 0.05f ? roll - 0.05f : roll < -0.05f ? roll + 0.05f : 0.0f;  // nearly level is level
     static constexpr float most[controls::TILTS] = {0, 0.95f, 0.70f, 0.50f};  // the lean that tilts all the way
     const float full = most[controls::tilt(int(player))], t = full > 0 ? lean / full : 0.0f;

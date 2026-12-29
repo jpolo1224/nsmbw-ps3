@@ -57,7 +57,7 @@ You can turn them off under **Graphics** in the options menu.
 | Tilt the controller, or right stick | Tilt lifts and platforms |
 | Start | Pause |
 
-Every player can change their buttons, and how far to tilt, under **Input** in the options menu. **Shake to spin** is there too: turn it on to spin by shaking the controller. Choose **Options** in the pause menu or in the menu on the world map to open it.
+Every player can change their buttons, and how far to tilt, under **Input** in the options menu. Buttons can tilt platforms too: set L2 to **Tilt left** and R2 to **Tilt right**, for example. **Shake to spin** is there too: turn it on to spin by shaking the controller. Choose **Options** in the pause menu or in the menu on the world map to open it.
 
 ## Good to know
 
