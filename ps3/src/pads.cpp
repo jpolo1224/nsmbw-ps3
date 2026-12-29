@@ -7,6 +7,7 @@
 #include "nsmbw_va.h"
 #include "hle_stubs.h"
 #include "../gx/src/video/rsx/pad_pictures.h"
+#include <cmath>
 #include <cstring>
 #include <io/pad.h>
 #include <cstdio>
@@ -17,12 +18,12 @@ namespace {
 enum : uint32_t { LEFT = 1u << 0, RIGHT = 1u << 1, DOWN = 1u << 2, UP = 1u << 3, PLUS = 1u << 4, TWO = 1u << 8, ONE = 1u << 9, A = 1u << 11, MINUS = 1u << 12, SHAKE = 1u << 31 };
 enum : uint32_t { SCREEN_LEFT = UP, SCREEN_RIGHT = DOWN, SCREEN_UP = RIGHT, SCREEN_DOWN = LEFT };  // the remote lies on its side
 enum { PADS = 7 };
-struct Pad { bool here; padData data; float roll; bool motion; } s_pad[PADS];  // roll: how far it leans to the right, -1 to 1
+struct Pad { bool here; padData data; float roll; bool motion; float force; bool still; int shaken; } s_pad[PADS];  // roll: how far it leans to the right, -1 to 1; force: what it feels beyond its own weight, in g; shaken: pictures a shake still counts for
 int s_player[PADS], s_players;  // which controller each player holds
 bool s_started;
 uint32_t s_held, s_presses; bool s_blocked;  // for the port's menu; blocked: until the button that closed it is let go
 
-struct Player { uint8_t action[controls::BUTTONS]; uint8_t tilt; };
+struct Player { uint8_t action[controls::BUTTONS]; uint8_t tilt; uint8_t shake = 0; };
 constexpr Player STANDARD = {{controls::JUMP, controls::BUBBLE, controls::RUN, controls::RUN, controls::SPIN, controls::SPIN, controls::SPIN, controls::SPIN}, 1};
 Player s_set[controls::PLAYERS] = {STANDARD, STANDARD, STANDARD, STANDARD}; bool s_changed;
 constexpr const char* SET_FILE = PS3_USRDIR "/data/controls.txt";
@@ -35,8 +36,12 @@ void readSet() {
         if (!good || v[controls::BUTTONS] >= controls::TILTS) break;
         q.tilt = uint8_t(v[controls::BUTTONS]); p = q;
     }
+    // After the four players, one number for each: the shaking. A file from before it has none
+    for (Player& p : s_set) { unsigned v; if (std::fscanf(f, "%u", &v) != 1 || v >= controls::SHAKES) break; p.shake = uint8_t(v); }
     std::fclose(f);
 }
+constexpr float SHAKE_FORCE[controls::SHAKES] = {0, 1.6f, 1.1f, 0.7f};  // in g
+constexpr int SHAKE_PICTURES = 8;
 int stick(unsigned v) { return int(v & 255) - 128; }
 void menuButtons() {
     namespace menu = controls;  // by name: this file has directions of its own, those of the remote
@@ -95,6 +100,9 @@ void update() {
             float x = (int(p.data.SENSOR_X) - 512) / 113.0f;
             x = x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x;
             p.roll += (x - p.roll) * 0.25f;
+            // Shaking: however it is held, a controller at rest feels one g, and turning it changes nothing about that
+            const float ax = (int(p.data.SENSOR_X) - 512) / 113.0f, ay = (int(p.data.SENSOR_Y) - 512) / 113.0f, az = (int(p.data.SENSOR_Z) - 512) / 113.0f;
+            p.force = std::sqrt(ax * ax + ay * ay + az * az) - 1.0f;
         }
         if (taken) std::memset(&p.data, 0, sizeof p.data);
     }
@@ -103,6 +111,13 @@ void update() {
     if (most < 0) { most = 0; if (FILE* f = std::fopen(PS3_USRDIR "/debug/players.txt", "r")) { if (std::fscanf(f, "%d", &most) != 1) most = 0; std::fclose(f); ps3_log("[pad] a test with %d players\n", most); } }
     if (n) while (n < most && n < 4) { s_player[n] = s_player[0]; n++; }
     s_players = n;
+    for (int i = 0; i < n && i < controls::PLAYERS; i++) {
+        Pad& p = s_pad[s_player[i]]; const float need = SHAKE_FORCE[s_set[i].shake];
+        if (p.shaken) p.shaken--;
+        if (!p.motion || need <= 0 || taken) { p.shaken = 0; p.still = false; continue; }
+        if (p.force < need * 0.4f) p.still = true;          // one shake counts once: it has to calm down in between
+        else if (p.force > need && p.still && !p.shaken) { p.still = false; p.shaken = SHAKE_PICTURES; }
+    }
     menuButtons();
     rumble(taken);
 }
@@ -158,6 +173,8 @@ int action(int p, int b) { return s_set[p].action[b]; }
 void setAction(int p, int b, int a) { s_set[p].action[b] = uint8_t(a); s_changed = true; }
 int tilt(int p) { return s_set[p].tilt; }
 void setTilt(int p, int t) { s_set[p].tilt = uint8_t(t); s_changed = true; }
+int shake(int p) { return s_set[p].shake; }
+void setShake(int p, int t) { s_set[p].shake = uint8_t(t); s_changed = true; }
 void standard(int p) { s_set[p] = STANDARD; s_changed = true; }
 bool here(int p) { return p < s_players; }
 bool hasMotion(int p) { return p < s_players && s_pad[s_player[p]].motion; }
@@ -165,7 +182,7 @@ uint32_t presses() { return s_presses; }
 void save() {
     if (!s_changed) return;
     s_changed = false;
-    if (FILE* f = std::fopen(SET_FILE, "w")) { for (const Player& p : s_set) { for (uint8_t a : p.action) std::fprintf(f, "%u ", a); std::fprintf(f, "%u\n", p.tilt); } std::fclose(f); }
+    if (FILE* f = std::fopen(SET_FILE, "w")) { for (const Player& p : s_set) { for (uint8_t a : p.action) std::fprintf(f, "%u ", a); std::fprintf(f, "%u\n", p.tilt); } for (const Player& p : s_set) std::fprintf(f, "%u ", p.shake); std::fprintf(f, "\n"); std::fclose(f); }
 }
 }
 
@@ -190,6 +207,7 @@ extern "C" uint32_t NsmbwControlsReadWpad(uint32_t player) {
         const bool down[controls::BUTTONS] = {d->BTN_CROSS != 0, d->BTN_CIRCLE != 0, d->BTN_SQUARE != 0, d->BTN_TRIANGLE != 0, d->BTN_L1 != 0, d->BTN_R1 != 0, d->BTN_L2 != 0, d->BTN_R2 != 0};
         static constexpr uint32_t does[controls::ACTIONS] = {TWO, ONE, SHAKE, A, 0};
         for (int i = 0; i < controls::BUTTONS; i++) if (down[i]) w |= does[controls::action(int(player), i)];
+        if (s_pad[s_player[player]].shaken > SHAKE_PICTURES / 2) w |= SHAKE;  // held for a moment, then let go, like a button
         return w;
     }
     if (d->BTN_L1 || d->BTN_R1 || d->BTN_L2 || d->BTN_R2) w |= SHAKE;

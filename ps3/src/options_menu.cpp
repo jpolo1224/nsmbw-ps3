@@ -93,6 +93,8 @@ std::vector<Row> BuildRows(int tab) {
         const int p = g.player;
         rows.push_back({T("Motion tilt"), Kind::Picker, {T("Off"), T("Low"), T("Medium"), T("High")}, controls::tilt(p), [p](int v) { controls::setTilt(p, v); },
                         T(controls::here(p) && !controls::hasMotion(p) ? "This controller has no motion sensor" : "Roll the controller to tilt platforms")});
+        rows.push_back({T("Shake to spin"), Kind::Picker, {T("Off"), T("Low"), T("Medium"), T("High")}, controls::shake(p), [p](int v) { controls::setShake(p, v); },
+                        T(controls::here(p) && !controls::hasMotion(p) ? "This controller has no motion sensor" : "Shake the controller to spin and to fly with a Propeller Suit")});
         for (int b = 0; b < controls::BUTTONS; b++) {
             static const char* const name[] = {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2"};
             rows.push_back({T(name[b]), Kind::Picker, {T("Jump"), T("Run / Grab"), T("Spin"), T("Bubble"), T("Nothing")}, controls::action(p, b), [p, b](int v) { controls::setAction(p, b, v); }, T("What the button does in a course"), b});
