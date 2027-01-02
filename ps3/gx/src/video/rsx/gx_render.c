@@ -188,9 +188,17 @@ static void *tex_memalign(u32 align, u32 bytes)
         return NULL;                    /* looked just now; what the HD pictures give back takes seven */
     tex_quarantine_reap(s_tex_frame, 1);
     m = rsxMemalign(align, bytes);
-    for (a = 0; !m && a < 4; a++) {
-        if (a < 3)                      /* a copy cannot be made again from the disc: never one just used */
-            copies += efb_surf_let_go(k_age[a]) + sheets_let_go(k_age[a]);
+    /* A texture is made again when it is needed. A copy of the screen is not:
+     * some are drawn once and used for as long as the course lasts. So copies
+     * something may still show go only when no texture is left to. */
+    for (a = 0; !m && a < 7; a++) {
+        if (a >= 4) {
+            copies += efb_surf_let_go(k_age[a - 4]);
+            tex_quarantine_reap(s_tex_frame, 1);
+            m = rsxMemalign(align, bytes);
+            continue;
+        }
+        copies += efb_surf_let_go(0) + sheets_let_go(k_age[a]);   /* those nothing can show any more */
         for (i = 0; i < TEXCACHE_SLOTS; i++) {
             TexEntry *e = &s_texcache[i];
             if (!e->valid || !e->pixels || s_tex_frame - e->hash_frame < k_age[a])
